@@ -269,7 +269,7 @@ self.resetAllSpecs()
 self.setLCD(l1: "CONNECTED TO BOARD  ", l2: "AUTHENTICATING...   ", l3: "                    ", l4: "                    ")
 updateUI {
 self.isConnected = true
-self.statusText = "(peripheral.name ?? "BLE") [(self.selectedBoard.rawValue)]"
+self.statusText = (peripheral.name ?? "BLE") + " [" + self.selectedBoard.rawValue + "]"
 }
 peripheral.readRSSI()
 self.startRSSITimer()
@@ -596,10 +596,10 @@ let namePart = String(upper[..<bRange.lowerBound])
 .replacingOccurrences(of: "▼", with: "")
 .trimmingCharacters(in: .whitespaces)
 if !namePart.isEmpty {
-let fullLcdSignature = "(namePart) [(String(format: "%03d", num))]"
+let fullLcdSignature = namePart + " [" + String(format: "%03d", num) + "]"
 let cleanLcdSig = fullLcdSignature.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "", with: "")
 if let match = db.first(where: {
-let dbSig = "($0.errorName.uppercased()) [(String(format: "%03d", $0.code))]"
+let dbSig = $0.errorName.uppercased() + " [" + String(format: "%03d", $0.code) + "]"
 let cleanDbSig = dbSig.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
 return cleanDbSig == cleanLcdSig
 }) {
