@@ -238,7 +238,7 @@ struct ContentView: View {
         if let op = ctcOperation {
             let items: [CTCGuideItem] = CTCOperationGuide.items(cabinet: cabinet, operation: op)
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(0..<items.count, id: \.self) { index in
+                ForEach(0..<items.count) { index in 
                     ctcGuideItemView(items[index])
                 }
             }
@@ -261,7 +261,7 @@ Text(headline)
 .font(.system(size: headSize, weight: .bold))
 .foregroundColor(.white.opacity(0.95))
 .fixedSize(horizontal: false, vertical: true)
-ForEach(0..<paths.count, id: .self) { i in
+ForEach(0..<paths.count) { i in
 Text(paths[i])
 .font(.system(size: pathSize, design: .monospaced))
 .foregroundColor(.cyan)
