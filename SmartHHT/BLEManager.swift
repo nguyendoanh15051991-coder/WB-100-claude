@@ -30,7 +30,6 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             scanErrorsFromLCD()
         }
     }
-    // Nút "Fault CTC": dò mã lỗi tủ cửa CTC ở dòng 3 và 4, chú thích theo WB / GT đang chọn
     @Published var detectedCTCErrorID: String? = nil
     @Published var ctcFaultMode: Bool = false {
         didSet {
@@ -44,7 +43,6 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             }
         }
     }
-    // Nút "Inverter Error": dò mã lỗi biến tần ở dòng 3 (ví dụ "1.CMD OFF ERR")
     @Published var detectedInverterError: InverterErrorDetail? = nil
     @Published var inverterErrorMode: Bool = false {
         didSet {
@@ -59,13 +57,11 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         }
     }
 
-    // HRGC-IGC5: chỉ tự dò mã S001-S999 khi tab được chọn
     @Published var detectedGroupParam: GroupParamMatch? = nil
     private var isGroupScanEnabled = false
     private var isGroupModeOnBLE = false
     private var pendingGroupParam: GroupParamMatch?
     private var groupParamWork: DispatchWorkItem?
-    // Mô phỏng cửa thang: nil khi thang không ở chế độ auto
     @Published var liftSim: LiftSimState? = nil
     @Published var liftSimPreview = LiftSimState(floor: "--", motion: .closed, direction: nil, isMoveMode: false)
     private var hideLiftSimWork: DispatchWorkItem?
@@ -74,18 +70,17 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private let enableHeartbeat = true
     private var lastTxTimestamp: Date = .distantPast
 
-    // Trạng thái bắt tay bảo mật chuẩn Android (Bd_Legacy_BT2 + libLegacy_Session)
     private enum HandshakePhase {
         case idle
-        case waitingSessionVerify // Bước 2-3: Đã gửi 8 byte Challenge, chờ dongle xác thực (timeout 450ms)
-        case waitingPcbInfo       // Bước 4-6: Đã gửi "OK" + 22 byte PCB Info, chờ 28 byte "WBMAIN..." (timeout 800ms)
-        case established          // Bước 7: Hoàn tất, chạy giao thức LCD 100ms
+        case waitingSessionVerify
+        case waitingPcbInfo
+        case established
     }
     private var handshakePhase: HandshakePhase = .idle
     private var handshakeBuffer = Data()
     private var handshakeTimeoutWork: DispatchWorkItem?
+    private var pcbTryStep = 0
 
-    // Hàng đợi truyền nhận BLE chuẩn Android (mỗi 100ms 1 byte, ghi có phản hồi .withResponse)
     private var rxPending = Data()
     private var txQueue: [Data] = []
     private var writeInFlight = false
@@ -119,10 +114,6 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var isFingerDown: Bool = false
     private var keyDownTimestamp: Date = .distantPast
 
-    // Giao thức phím khóa cứng theo Board đã chọn (không tự dò LCD):
-    // - WBVF / GSP / WBVF2 (useTapKeys = false): giữ phím lặp mỗi 100ms.
-    // - ETC (CTC / DINV / HRGC / IGC5) (useTapKeys = true): mỗi lần ấn gửi đúng 1 byte phím,
-    //   bắt buộc chèn tối thiểu 2 byte 0x00 ngăn cách để chống nhảy thông số.
     private var useTapKeys = false
     private var tapQueue: [UInt8] = []
     private var nulSinceKey = 99
@@ -242,33 +233,35 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         }
     }
 
-func connect(to peripheral: CBPeripheral, board: SelectedBoardType) {
-stopScan()
-updateUI {
-self.selectedBoard = board
-self.cabinetType = (board == .gsp) ? .gt : .wb
-self.statusText = "Connecting ((board.rawValue))..."
-}
-bleQueue.async {
-self.selectedBoard = board
-self.useTapKeys = (board == .etc)
-self.connectedPeripheral = peripheral
-self.connectedPeripheral?.delegate = self
-self.centralManager.connect(peripheral, options: nil)
-}
-}
-func disconnect() {
-bleQueue.async {
-self.stopTimers()
-self.handshakePhase = .idle
-if let peripheral = self.connectedPeripheral {
-self.centralManager.cancelPeripheralConnection(peripheral)
-}
-}
-}
-func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-self.isStreaming = true
-self.handshakePhase = .idle
+    func connect(to peripheral: CBPeripheral, board: SelectedBoardType) {
+        stopScan()
+        updateUI {
+            self.selectedBoard = board
+            self.cabinetType = (board == .gsp) ? .gt : .wb
+            self.statusText = "Connecting (\(board.rawValue))..."
+        }
+        bleQueue.async {
+            self.selectedBoard = board
+            self.useTapKeys = (board == .etc)
+            self.connectedPeripheral = peripheral
+            self.connectedPeripheral?.delegate = self
+            self.centralManager.connect(peripheral, options: nil)
+        }
+    }
+
+    func disconnect() {
+        bleQueue.async {
+            self.stopTimers()
+            self.handshakePhase = .idle
+            if let peripheral = self.connectedPeripheral {
+                self.centralManager.cancelPeripheralConnection(peripheral)
+            }
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        self.isStreaming = true
+        self.handshakePhase = .idle
 self.handshakeBuffer = Data()
 self.useTapKeys = (self.selectedBoard == .etc)
 self.clearScreenBuffer()
@@ -276,7 +269,7 @@ self.resetAllSpecs()
 self.setLCD(l1: "CONNECTED TO BOARD  ", l2: "AUTHENTICATING...   ", l3: "                    ", l4: "                    ")
 updateUI {
 self.isConnected = true
-self.statusText = "\(peripheral.name ?? "BLE") [\(self.selectedBoard.rawValue)]"
+self.statusText = "(peripheral.name ?? "BLE") [(self.selectedBoard.rawValue)]"
 }
 peripheral.readRSSI()
 self.startRSSITimer()
@@ -338,16 +331,14 @@ peripheral.setNotifyValue(true, for: char)
 }
 }
 if self.writeCharacteristic != nil && self.readCharacteristic != nil && self.handshakePhase == .idle {
-// Bước 1: Đã kết nối & bật Notify -> nghỉ 100ms rồi chạy quy trình bắt tay
 self.bleQueue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
 self?.startHyundaiHandshake()
 }
 }
 }
-// MARK: - Quy trình bắt tay chuẩn Android (Bd_Legacy_BT2 + libLegacy_Session)
+// MARK: - Quy trình bắt tay chuẩn Android (Gộp tự động WBVF -> WBVF2)
 private func startHyundaiHandshake() {
 guard isStreaming, writeCharacteristic != nil else { return }
-// Bước 2 & 3: Tạo Challenge 8 byte và gửi xuống module, chờ phản hồi tối đa 450ms
 handshakePhase = .waitingSessionVerify
 handshakeBuffer = Data()
 let challenge = HyundaiHHTProtocol.makeSession()
@@ -355,7 +346,6 @@ enqueuePacket(challenge)
 handshakeTimeoutWork?.cancel()
 let timeoutWork = DispatchWorkItem { [weak self] in
 guard let self = self, self.handshakePhase == .waitingSessionVerify else { return }
-// Hết 450ms không có phản hồi xác thực (module BLE thường không có chip bảo mật):
 self.finishHandshakeAndStartLoop()
 }
 handshakeTimeoutWork = timeoutWork
@@ -364,21 +354,16 @@ bleQueue.asyncAfter(deadline: .now() + 0.45, execute: timeoutWork)
 private func handleHandshakeRX(_ data: Data) {
 handshakeBuffer.append(data)
 if handshakePhase == .waitingSessionVerify {
-// Bước 6a: Chạy verifySession kiểm tra phản hồi từ dongle Hyundai
 if HyundaiHHTProtocol.verifySession(handshakeBuffer) {
 handshakeTimeoutWork?.cancel()
 handshakeBuffer = Data()
-// Bước 4: Gửi "OK" (2 byte ASCII) mở khóa Dongle
 enqueuePacket(Data([0x4F, 0x4B]))
-// Nếu chọn ETC (CTC / DINV / HRGC / IGC5):
-// Bỏ qua hoàn toàn gói 22-byte và gói WBMAIN để tránh làm bo phụ tự nhảy thông số!
 if self.selectedBoard == .etc {
 bleQueue.asyncAfter(deadline: .now() + 0.12) { [weak self] in
 self?.finishHandshakeAndStartLoop()
 }
 } else {
 handshakePhase = .waitingPcbInfo
-// Nghỉ 110ms rồi gửi đúng 1 gói PCB Handshake 22 byte của loại tủ đã chọn
 bleQueue.asyncAfter(deadline: .now() + 0.11) { [weak self] in
 guard let self = self, self.handshakePhase == .waitingPcbInfo else { return }
 self.sendSelectedPcbInfo()
@@ -386,7 +371,6 @@ self.sendSelectedPcbInfo()
 }
 }
 } else if handshakePhase == .waitingPcbInfo {
-// Phân tích gói 28 byte "WBMAIN..." để lấy sẵn mã công trình (projNum)
 if let wbMainRange = handshakeBuffer.range(of: Data("WBMAIN".utf8)) {
 let startIdx = wbMainRange.lowerBound
 if handshakeBuffer.count >= startIdx + 28 {
@@ -407,31 +391,37 @@ finishHandshakeAndStartLoop()
 }
 }
 private func sendSelectedPcbInfo() {
-guard handshakePhase == .waitingPcbInfo,
-let idx = selectedBoard.pcbCodeIndex else {
+pcbTryStep = 0
+sendNextPcbAttempt()
+}
+private func sendNextPcbAttempt() {
+guard handshakePhase == .waitingPcbInfo else { return }
+let indices = selectedBoard.pcbCodeIndices
+guard pcbTryStep < indices.count else {
 finishHandshakeAndStartLoop()
 return
 }
-enqueuePacket(HyundaiHHTProtocol.pcbHandshakePacket(index: idx))
+let codeIndex = indices[pcbTryStep]
+enqueuePacket(HyundaiHHTProtocol.pcbHandshakePacket(index: codeIndex))
 handshakeTimeoutWork?.cancel()
 let work = DispatchWorkItem { [weak self] in
 guard let self = self, self.handshakePhase == .waitingPcbInfo else { return }
-self.finishHandshakeAndStartLoop()
+self.pcbTryStep += 1
+self.sendNextPcbAttempt()
 }
 handshakeTimeoutWork = work
-bleQueue.asyncAfter(deadline: .now() + 0.80, execute: work)
+let waitTime: TimeInterval = (pcbTryStep + 1 < indices.count) ? 0.50 : 0.60
+bleQueue.asyncAfter(deadline: .now() + waitTime, execute: work)
 }
 private func finishHandshakeAndStartLoop() {
 handshakeTimeoutWork?.cancel()
 handshakeTimeoutWork = nil
 handshakeBuffer = Data()
 handshakePhase = .established
-// Khóa cứng chế độ phím theo Board đã chọn lúc Scan BLE (không tự đoán qua LCD)
 useTapKeys = (selectedBoard == .etc)
 tapQueue.removeAll()
 nulSinceKey = 99
 setLCD(l1: "CONNECTED TO BOARD  ", l2: "WAITING LCD DATA... ", l3: "                    ", l4: "                    ")
-// Bước 7: Bắt đầu giao tiếp HHT 100ms chuẩn
 enqueueWrite(HyundaiHHTProtocol.keyNUL)
 if enableHeartbeat {
 startHeartbeat()
@@ -606,10 +596,10 @@ let namePart = String(upper[..<bRange.lowerBound])
 .replacingOccurrences(of: "▼", with: "")
 .trimmingCharacters(in: .whitespaces)
 if !namePart.isEmpty {
-let fullLcdSignature = "\(namePart) [\(String(format: "%03d", num))]"
+let fullLcdSignature = "(namePart) [(String(format: "%03d", num))]"
 let cleanLcdSig = fullLcdSignature.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "", with: "")
 if let match = db.first(where: {
-let dbSig = "\($0.errorName.uppercased()) [\(String(format: "%03d", $0.code))]"
+let dbSig = "($0.errorName.uppercased()) [(String(format: "%03d", $0.code))]"
 let cleanDbSig = dbSig.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
 return cleanDbSig == cleanLcdSig
 }) {
@@ -903,24 +893,7 @@ if self.elSpeed == "--" {
 self.elSpeed = cleanValue
 }
 }
-return
 }
-if title.contains("PROJECT NO") && !isMenuIndexLine(cleanValue) {
-updateUI {
-if self.projectNo == "--" {
-self.projectNo = cleanValue
-}
-}
-}
-}
-private func isMenuIndexLine(_ text: String) -> Bool {
-var idx = text.startIndex
-var hasDigit = false
-while idx < text.endIndex && text[idx].isNumber {
-hasDigit = true
-idx = text.index(after: idx)
-}
-return hasDigit && idx < text.endIndex && text[idx] == "."
 }
 private func clearScreenBuffer() {
 screenBuffer = Array(
@@ -999,7 +972,6 @@ sendNulByte()
 }
 return
 }
-// Giữ phím quá 0.5s mới lặp lại (vẫn phải chèn 2 byte 0x00 giữa mỗi lần lặp để không nhảy số)
 if isFingerDown && currentKey != HyundaiHHTProtocol.keyNUL &&
 Date().timeIntervalSince(keyDownTimestamp) > tapHoldRepeatDelay {
 if nulSinceKey >= tapMinNulGap {

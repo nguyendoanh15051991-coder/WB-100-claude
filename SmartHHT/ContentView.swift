@@ -1120,7 +1120,7 @@ pendingDevice = nil
 }
 private func applyBoardSelection(_ board: SelectedBoardType) {
 switch board {
-case .wbvf, .wbvf2, .gsp:
+case .wbvf, .gsp:
 showGPIO = true
 showError = true
 showCTC = false
