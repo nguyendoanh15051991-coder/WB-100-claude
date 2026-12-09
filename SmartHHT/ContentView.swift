@@ -20,19 +20,16 @@ struct ContentView: View {
     // Tab ẩn/hiện, app nhớ lựa chọn cho lần mở sau
     @AppStorage("showGPIOPanel") private var showGPIO = true
     @AppStorage("showErrorPanel") private var showError = true
-    // Tab HRGC (tủ nhóm)
-    @AppStorage("showGroupParamPanel") private var showGroupParam = false
-    // Tab IGC5 (tủ nhóm)
-    @AppStorage("showIGC5Panel") private var showIGC5 = false
-    // Tab CTC (tủ cửa)
+    // Tab CTC (tủ cửa): chọn thì GPIO tự ẩn, TROUBLE vẫn dùng được
     @AppStorage("showCTCPanel") private var showCTC = false
     @State private var ctcOperation: CTCOperation? = nil
     // Mô phỏng cửa: "auto" = chỉ hiện khi thang chạy auto, "always" = luôn hiện, "off" = ẩn
     @AppStorage("doorSimMode") private var doorSimMode: String = "auto"
 
-    private var showGroupPanel: Bool { showGroupParam || showIGC5 }
+    // Tự động bật thẻ giải thích tủ nhóm khi bắt được mã S001-S999 ở chế độ ETC
+    private var showGroupPanel: Bool { ble.detectedGroupParam != nil }
     private var panelCount: Int {
-        [showGPIO, showError, showGroupParam, showIGC5, showCTC].filter { $0 }.count
+        [showGPIO, showError, showGroupPanel, showCTC].filter { $0 }.count
     }
     private var textScale: CGFloat {
         (panelCount <= 1 && !showGPIO) ? 1.35 : 1.0
@@ -126,21 +123,6 @@ struct ContentView: View {
                 ble.clearLiftSim()
             }
         }
-        .onAppear {
-            if showGroupParam && showIGC5 { showIGC5 = false }
-            if showGroupPanel {
-                enforceExclusivePanels(groupSelected: true)
-            }
-            applyGroupMode()
-        }
-        .onChange(of: showGroupParam) { _ in applyGroupMode() }
-        .onChange(of: showIGC5) { _ in applyGroupMode() }
-    }
-
-    private var groupTabName: String { showIGC5 ? "IGC5" : "HRGC" }
-
-    private func applyGroupMode() {
-        ble.setGroupScan(enabled: showGroupPanel)
     }
 
     private var displayedLiftSim: LiftSimState? {
@@ -157,25 +139,11 @@ struct ContentView: View {
         return displayedLiftSim != nil && !errorExpanded
     }
 
-    private func enforceExclusivePanels(groupSelected: Bool) {
-        if groupSelected {
-            showGPIO = false
-            showError = false
-            showCTC = false
-            selectedSignal = nil
-        } else {
-            showGroupParam = false
-            showIGC5 = false
-        }
-    }
-
     private func enforceCTCPanels(selected title: String) {
         if title == "CTC" {
             showGPIO = false
-            showGroupParam = false
-            showIGC5 = false
             selectedSignal = nil
-        } else if title == "GPIO" || title == "HRGC" || title == "IGC5" {
+        } else if title == "GPIO" {
             showCTC = false
         }
     }
@@ -184,8 +152,6 @@ struct ContentView: View {
         HStack(spacing: 6) {
             panelToggleButton(title: "GPIO", isOn: $showGPIO)
             panelToggleButton(title: "TROUBLE", isOn: $showError)
-            panelToggleButton(title: "HRGC", isOn: $showGroupParam)
-            panelToggleButton(title: "IGC5", isOn: $showIGC5)
             panelToggleButton(title: "CTC", isOn: $showCTC)
         }
         .padding(.horizontal, 12)
@@ -197,14 +163,7 @@ struct ContentView: View {
             generator.impactOccurred()
             isOn.wrappedValue.toggle()
             if isOn.wrappedValue {
-                if title == "CTC" {
-                    enforceCTCPanels(selected: title)
-                } else {
-                    enforceCTCPanels(selected: title)
-                    if title == "HRGC" { showIGC5 = false }
-                    if title == "IGC5" { showGroupParam = false }
-                    enforceExclusivePanels(groupSelected: title == "HRGC" || title == "IGC5")
-                }
+                enforceCTCPanels(selected: title)
             }
         }) {
             HStack(spacing: 3) {
@@ -226,8 +185,8 @@ struct ContentView: View {
     private func updatingNotice(_ err: ElevatorErrorDetail) -> String {
         let code: String = String(format: "%03d", err.code)
         let cabinet: String = ble.cabinetType.rawValue
-        let vi: String = "• Mã [\(code)] (\(cabinet)): Đang cập nhật."
-        let en: String = "• Code [\(code)] (\(cabinet)): Updating."
+        let vi: String = "• Mã [" + code + "] (" + cabinet + "): Đang cập nhật."
+        let en: String = "• Code [" + code + "] (" + cabinet + "): Updating."
         return tr(vi, en)
     }
 
@@ -253,36 +212,38 @@ struct ContentView: View {
     }
 
     private func ctcHeaderRow(cabinet: ElevatorCabinetType) -> some View {
-let board: String = cabinet == .gt ? "GT-DINV" : "CTW3S1"
-let title: String = "CTC – \(cabinet.rawValue) (\(board))"
-let titleSize: CGFloat = 11.5 * textScale
-return HStack(spacing: 6) {
-Image(systemName: "rectangle.split.2x1")
-.font(.caption)
-.foregroundColor(.cyan)
-Text(title)
-.font(.system(size: titleSize, weight: .heavy, design: .monospaced))
-.foregroundColor(.yellow)
-Spacer(minLength: 0)
-}
-}
-private var ctcButtonsRow: some View {
-HStack(spacing: 6) {
-ctcOperationButton(title: "Open Operation", operation: .open)
-ctcOperationButton(title: "Close Operation", operation: .close)
-}
-}
-@ViewBuilder
-private func ctcGuideBody(cabinet: ElevatorCabinetType) -> some View {
-if let op = ctcOperation {
-let items: [CTCGuideItem] = CTCOperationGuide.items(cabinet: cabinet, operation: op)
-VStack(alignment: .leading, spacing: 6) {
-ForEach(items.indices, id: \.self) { index in
-ctcGuideItemView(items[index])
-}
-}
-} else {
-let hint: String = tr("Chọn Open Operation hoặc Close Operation để xem cách chỉnh thông số cửa.",
+        let board: String = cabinet == .gt ? "GT-DINV" : "CTW3S1"
+        let title: String = "CTC – " + cabinet.rawValue + " (" + board + ")"
+        let titleSize: CGFloat = 11.5 * textScale
+        return HStack(spacing: 6) {
+            Image(systemName: "rectangle.split.2x1")
+                .font(.caption)
+                .foregroundColor(.cyan)
+            Text(title)
+                .font(.system(size: titleSize, weight: .heavy, design: .monospaced))
+                .foregroundColor(.yellow)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var ctcButtonsRow: some View {
+        HStack(spacing: 6) {
+            ctcOperationButton(title: "Open Operation", operation: .open)
+            ctcOperationButton(title: "Close Operation", operation: .close)
+        }
+    }
+
+    @ViewBuilder
+    private func ctcGuideBody(cabinet: ElevatorCabinetType) -> some View {
+        if let op = ctcOperation {
+            let items: [CTCGuideItem] = CTCOperationGuide.items(cabinet: cabinet, operation: op)
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(0..<items.count, id: \.self) { index in
+                    ctcGuideItemView(items[index])
+                }
+            }
+        } else {
+            let hint: String = tr("Chọn Open Operation hoặc Close Operation để xem cách chỉnh thông số cửa.",
 "Choose Open Operation or Close Operation to see the door parameter adjustments.")
 let hintSize: CGFloat = 10.5 * textScale
 Text(hint)
@@ -300,7 +261,7 @@ Text(headline)
 .font(.system(size: headSize, weight: .bold))
 .foregroundColor(.white.opacity(0.95))
 .fixedSize(horizontal: false, vertical: true)
-ForEach(paths.indices, id: \.self) { i in
+ForEach(0..<paths.count, id: .self) { i in
 Text(paths[i])
 .font(.system(size: pathSize, design: .monospaced))
 .foregroundColor(.cyan)
@@ -328,22 +289,19 @@ Text(title)
 .cornerRadius(6)
 }
 }
+// Thẻ tự động hiện khi bắt được mã thông số tủ nhóm S001 - S999
 private var groupParamCard: some View {
 let match = ble.detectedGroupParam
 return VStack(alignment: .leading, spacing: 6) {
 HStack(alignment: .top, spacing: 6) {
-Image(systemName: match != nil ? "slider.horizontal.3" : "magnifyingglass")
+Image(systemName: "slider.horizontal.3")
 .font(.caption)
-.foregroundColor(match != nil ? .cyan : .gray)
+.foregroundColor(.cyan)
 if let m = match {
 Text([m.code, m.name].filter { !$0.isEmpty }.joined(separator: "  "))
 .font(.system(size: 11.5 * textScale, weight: .heavy, design: .monospaced))
 .foregroundColor(.yellow)
 .fixedSize(horizontal: false, vertical: true)
-} else {
-Text(tr(groupTabName + ": chờ mục cài đặt trên LCD", groupTabName + ": waiting for a setting item on LCD"))
-.font(.system(size: 11 * textScale, weight: .medium, design: .monospaced))
-.foregroundColor(.gray)
 }
 Spacer(minLength: 0)
 }
@@ -367,7 +325,7 @@ Text(tr("• Tên mục này chưa có trong tài liệu.", "• This item name 
 .cornerRadius(12)
 .overlay(
 RoundedRectangle(cornerRadius: 12)
-.stroke(match != nil ? Color.cyan.opacity(0.6) : Color.white.opacity(0.12), lineWidth: 1)
+.stroke(Color.cyan.opacity(0.6), lineWidth: 1)
 )
 .padding(.horizontal, 12)
 }
@@ -441,7 +399,7 @@ return Image(systemName: iconName)
 private var errorTitle: some View {
 if ble.ctcFaultMode {
 if let ctc = shownCTCError {
-Text("CTC \(ble.cabinetType.rawValue): \(ctc.name)")
+Text("CTC " + ble.cabinetType.rawValue + ": " + ctc.name)
 .font(.system(size: 11.5 * textScale, weight: .heavy, design: .monospaced))
 .foregroundColor(.yellow)
 .lineLimit(1)
@@ -480,7 +438,7 @@ ElevatorErrorDatabase.shared.errors(for: ble.cabinetType).map { $0.code }.max() 
 }
 private func errorTitleText(_ err: ElevatorErrorDetail) -> String {
 let codeText: String = String(format: "%03d", err.code)
-return "\(err.errorName) [\(codeText)]"
+return err.errorName + " [" + codeText + "]"
 }
 private var errorGuideButton: some View {
 let title: String = showErrorGuide ? tr("Ẩn sửa lỗi", "Hide fix") : tr("Hiện sửa lỗi", "Show fix")
@@ -512,7 +470,7 @@ let placeholder: String = ble.ctcFaultMode
 ? tr("Nhập tên lỗi CTC (OC FAULT...)", "Enter CTC error (OC FAULT...)")
 : (ble.inverterErrorMode
 ? tr("Nhập tên lỗi Inverter (OC FAULT...)", "Enter inverter error (OC FAULT...)")
-: tr("Nhập mã (1-(maxErrorCode)) hoặc ER_...", "Enter code (1-(maxErrorCode)) or ER_..."))
+: tr("Nhập mã (1-" + String(maxErrorCode) + ") hoặc ER_...", "Enter code (1-" + String(maxErrorCode) + ") or ER_..."))
 return VStack(alignment: .leading, spacing: 5) {
 HStack(spacing: 6) {
 Image(systemName: "magnifyingglass")
@@ -633,7 +591,7 @@ Text(tr("Bạn có thể nhập tên lỗi vào ô trên để tra cứu (ví d�
 } else if let err = shownError {
 errorDetailContentView(err)
 } else {
-Text(tr("Bạn có thể nhập mã số (1–(maxErrorCode)) hoặc tên ER_... vào ô trên để tra cứu nhanh.", "Enter a code number (1–(maxErrorCode)) or an ER_... name above to look it up quickly."))
+Text(tr("Bạn có thể nhập mã số (1–" + String(maxErrorCode) + ") hoặc tên ER_... vào ô trên để tra cứu nhanh.", "Enter a code number (1–" + String(maxErrorCode) + ") or an ER_... name above to look it up quickly."))
 .font(.system(size: 10.5 * textScale))
 .foregroundColor(.gray)
 }
@@ -1124,13 +1082,9 @@ case .wbvf, .gsp:
 showGPIO = true
 showError = true
 showCTC = false
-showGroupParam = false
-showIGC5 = false
 case .etc:
 showCTC = true
 showGPIO = false
-showGroupParam = false
-showIGC5 = false
 }
 }
 }

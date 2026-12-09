@@ -57,11 +57,12 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         }
     }
 
+    // Tự động dò mã S001-S999 chỉ khi kết nối chế độ ETC
     @Published var detectedGroupParam: GroupParamMatch? = nil
-    private var isGroupScanEnabled = false
-    private var isGroupModeOnBLE = false
     private var pendingGroupParam: GroupParamMatch?
     private var groupParamWork: DispatchWorkItem?
+
+    // Mô phỏng cửa thang: nil khi thang không ở chế độ auto
     @Published var liftSim: LiftSimState? = nil
     @Published var liftSimPreview = LiftSimState(floor: "--", motion: .closed, direction: nil, isMoveMode: false)
     private var hideLiftSimWork: DispatchWorkItem?
@@ -238,7 +239,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         updateUI {
             self.selectedBoard = board
             self.cabinetType = (board == .gsp) ? .gt : .wb
-            self.statusText = "Connecting (\(board.rawValue))..."
+            self.statusText = "Connecting (" + board.rawValue + ")..."
         }
         bleQueue.async {
             self.selectedBoard = board
@@ -260,8 +261,8 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        self.isStreaming = true
-        self.handshakePhase = .idle
+self.isStreaming = true
+self.handshakePhase = .idle
 self.handshakeBuffer = Data()
 self.useTapKeys = (self.selectedBoard == .etc)
 self.clearScreenBuffer()
@@ -433,7 +434,7 @@ if self.handshakePhase != .established {
 self.handleHandshakeRX(data)
 return
 }
-if self.isGroupModeOnBLE {
+if self.selectedBoard == .etc {
 self.rxPending.append(data)
 } else {
 self.parseHyundaiStream(data)
@@ -468,7 +469,7 @@ caretX += 1
 }
 }
 if isUpdated {
-if isGroupModeOnBLE {
+if selectedBoard == .etc {
 flushLCD()
 } else {
 scheduleLCDFlush()
@@ -490,14 +491,17 @@ let l1 = String(screenBuffer.item(at: 0) ?? [])
 let l2 = String(screenBuffer.item(at: 1) ?? [])
 let l3 = String(screenBuffer.item(at: 2) ?? [])
 let l4 = String(screenBuffer.item(at: 3) ?? [])
-if !isGroupModeOnBLE {
+if selectedBoard != .etc {
 syncDoorZoneFromLCD(row0Bytes: rawByteRow0, line1: l1)
 extractElevatorSpecs(line3: l3, line4: l4)
-scanErrorsFromLCD(l2: l2, l3: l3, l4: l4)
-autoClearFixedError(line1: l1, rows: [l2, l3, l4])
 updateUI { self.updateLiftSim(lines: [l1, l2, l3, l4]) }
 }
+scanErrorsFromLCD(l2: l2, l3: l3, l4: l4)
+autoClearFixedError(line1: l1, rows: [l2, l3, l4])
+// Chỉ quét thông số tủ nhóm S001-S999 khi đang kết nối chế độ ETC
+if selectedBoard == .etc {
 updateUI { self.scanGroupParam(l2: l2, l3: l3, l4: l4) }
+}
 publishLCD([l1, l2, l3, l4])
 }
 func scanErrorsFromLCD(l2: String? = nil, l3: String? = nil, l4: String? = nil) {
@@ -658,30 +662,13 @@ self.clearErrorWork = work
 DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
 }
 }
-func setGroupScan(enabled: Bool) {
-isGroupScanEnabled = enabled
-bleQueue.async {
-let wasGroup = self.isGroupModeOnBLE
-self.isGroupModeOnBLE = enabled
-if wasGroup != enabled && !self.rxPending.isEmpty {
-let pending = self.rxPending
-self.rxPending = Data()
-self.parseHyundaiStream(pending)
-}
-}
-clearGroupParam()
-if enabled {
-clearLiftSim()
-scanGroupParam(l2: line2, l3: line3, l4: line4)
-}
-}
 func clearLiftSim() {
 hideLiftSimWork?.cancel()
 hideLiftSimWork = nil
 liftSim = nil
 }
 private func updateLiftSim(lines: [String]) {
-guard !isGroupScanEnabled else { return }
+guard selectedBoard != .etc else { return }
 let reading = LiftStatusReader.read(lines: lines)
 var shownFloor: String? = reading.floor
 if let idx = reading.floorIndex {
@@ -745,13 +732,13 @@ pendingGroupParam = nil
 detectedGroupParam = nil
 }
 private func scanGroupParam(l2: String, l3: String, l4: String) {
-guard isGroupScanEnabled else { return }
+guard selectedBoard == .etc else { return }
 let found = GroupParamDatabase.match(line2: l2, line3: l3, line4: l4)
 guard found != pendingGroupParam else { return }
 pendingGroupParam = found
 groupParamWork?.cancel()
 let work = DispatchWorkItem { [weak self] in
-guard let self = self, self.isGroupScanEnabled else { return }
+guard let self = self, self.selectedBoard == .etc else { return }
 if self.detectedGroupParam != found {
 self.detectedGroupParam = found
 }
@@ -996,7 +983,7 @@ heartbeatTimer = timer
 }
 private func protocolTick() {
 guard handshakePhase == .established else { return }
-if isGroupModeOnBLE && !rxPending.isEmpty {
+if selectedBoard == .etc && !rxPending.isEmpty {
 let pending = rxPending
 rxPending = Data()
 parseHyundaiStream(pending)
@@ -1071,7 +1058,7 @@ rssiTimer?.cancel()
 let timer = DispatchSource.makeTimerSource(queue: bleQueue)
 timer.schedule(deadline: .now() + 1.5, repeating: 1.5)
 timer.setEventHandler { [weak self] in
-guard let self = self, !self.isGroupModeOnBLE else { return }
+guard let self = self, self.selectedBoard != .etc else { return }
 self.connectedPeripheral?.readRSSI()
 }
 timer.resume()
