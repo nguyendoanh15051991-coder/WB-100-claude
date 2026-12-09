@@ -162,6 +162,7 @@ struct LiftSimulationView: View {
     @State private var anchorOpenness: CGFloat = 1
 
     private static let travelSeconds: Double = 3.0
+    private static let flickerHoldSeconds: Double = 1.5
     private var isDoorMoving: Bool { state.motion == .closing || state.motion == .opening }
     private func d(_ v: CGFloat) -> CGFloat { v * scale }
 
@@ -361,14 +362,24 @@ struct LiftSimulationView: View {
     private func begin(_ motion: LiftMotion, initial: Bool) {
         let now = Date()
         var start: CGFloat
+        var holdPosition = false
         if initial {
             // Mới hiện: đặt cửa đúng trạng thái đang có
             start = (motion == .opened || motion == .closing) ? 1 : 0
         } else {
             start = Self.doorPosition(anchorMotion, from: anchorOpenness, since: anchorDate, now: now)
+            // Chống nháy chữ trên LCD: vừa hiện Door_Closed (hoặc Door_Opened) chưa tới 1,5 s mà lại hiện
+            // Door_Closing (Door_Opening) thì đó chỉ là nháy, giữ nguyên cửa — không bật mở lại rồi đóng lại.
+            let elapsed = now.timeIntervalSince(anchorDate)
+            if elapsed < Self.flickerHoldSeconds {
+                if motion == .closing && anchorMotion == .closed { start = 0; holdPosition = true }
+                if motion == .opening && anchorMotion == .opened { start = 1; holdPosition = true }
+            }
         }
-        if motion == .closing && start < 0.05 { start = 1 }
-        if motion == .opening && start > 0.95 { start = 0 }
+        if !holdPosition {
+            if motion == .closing && start < 0.05 { start = 1 }
+            if motion == .opening && start > 0.95 { start = 0 }
+        }
         anchorMotion = motion
         anchorOpenness = start
         anchorDate = now
