@@ -4,22 +4,20 @@ import CoreBluetooth
 import AVFoundation
 import ReplayKit
 
-// Danh sách 4 loại Board hiển thị trong hộp thoại khi chạm vào module BLE lúc Scan
+// 3 chế độ chọn Board gọn nhẹ, tự động nhận diện WBVF / WBVF2
 enum SelectedBoardType: String, CaseIterable, Identifiable {
-    case wbvf  = "WBVF"
-    case gsp   = "GSP"
-    case wbvf2 = "WBVF2"
-    case etc   = "ETC (CTC / DINV / HRGC / IGC5)"
+    case wbvf = "WBVF"
+    case gsp  = "GSP"
+    case etc  = "ETC (CTC / DINV / HRGC / IGC5)"
     
     var id: String { rawValue }
     
-    // Chỉ số tương ứng trong pcbHandshakeCodes (nil = bỏ qua gửi 22-byte như Android)
-    var pcbCodeIndex: Int? {
+    // Danh sách chỉ số gói 22-byte cần gửi (rỗng = bỏ qua như ETC)
+    var pcbCodeIndices: [Int] {
         switch self {
-        case .wbvf:  return 0
-        case .gsp:   return 1
-        case .wbvf2: return 2
-        case .etc:   return nil
+        case .wbvf: return [0, 2] // Thử WBVF (0) trước, sau 500ms chưa có phản hồi thì gửi tiếp WBVF2 (2)
+        case .gsp:  return [1]    // Gửi thẳng GSP / GT (1)
+        case .etc:  return []     // Bỏ qua hoàn toàn 22-byte
         }
     }
 }
@@ -39,7 +37,6 @@ struct HyundaiHHTProtocol {
     static let nrfWriteChar     = CBUUID(string: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
     static let nrfReadChar      = CBUUID(string: "6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
     
-    // Bộ mã phím duy nhất cho tất cả các dòng tủ Hyundai (WBVF, GSP, WBVF2, CTC, DINV, HRGC, IGC5)
     static let keyNUL: UInt8 = 0x00
     static let keyESC: UInt8 = 0x01
     static let keyUP:  UInt8 = 0x02
@@ -402,7 +399,7 @@ let s2 = makeSeed(r2, r3)
 return Data([r0, r1, s1.0, s1.1, r2, r3, s2.0, s2.1])
 }
 static func verifySession(_ data: Data) -> Bool {
-let bytes = [UInt8](data)
+let bytes = UInt8
 guard bytes.count >= 8 else { return false }
 for offset in 0...(bytes.count - 8) {
 let s1 = makeSeed(bytes[offset], bytes[offset + 1])
