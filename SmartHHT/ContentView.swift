@@ -254,7 +254,7 @@ struct ContentView: View {
 
     private func ctcHeaderRow(cabinet: ElevatorCabinetType) -> some View {
 let board: String = cabinet == .gt ? "GT-DINV" : "CTW3S1"
-let title: String = "CTC – (cabinet.rawValue) ((board))"
+let title: String = "CTC – \(cabinet.rawValue) (\(board))"
 let titleSize: CGFloat = 11.5 * textScale
 return HStack(spacing: 6) {
 Image(systemName: "rectangle.split.2x1")
@@ -277,7 +277,7 @@ private func ctcGuideBody(cabinet: ElevatorCabinetType) -> some View {
 if let op = ctcOperation {
 let items: [CTCGuideItem] = CTCOperationGuide.items(cabinet: cabinet, operation: op)
 VStack(alignment: .leading, spacing: 6) {
-ForEach(items.indices, id: .self) { index in
+ForEach(items.indices, id: \.self) { index in
 ctcGuideItemView(items[index])
 }
 }
@@ -300,7 +300,7 @@ Text(headline)
 .font(.system(size: headSize, weight: .bold))
 .foregroundColor(.white.opacity(0.95))
 .fixedSize(horizontal: false, vertical: true)
-ForEach(paths.indices, id: .self) { i in
+ForEach(paths.indices, id: \.self) { i in
 Text(paths[i])
 .font(.system(size: pathSize, design: .monospaced))
 .foregroundColor(.cyan)
@@ -441,7 +441,7 @@ return Image(systemName: iconName)
 private var errorTitle: some View {
 if ble.ctcFaultMode {
 if let ctc = shownCTCError {
-Text("CTC (ble.cabinetType.rawValue): (ctc.name)")
+Text("CTC \(ble.cabinetType.rawValue): \(ctc.name)")
 .font(.system(size: 11.5 * textScale, weight: .heavy, design: .monospaced))
 .foregroundColor(.yellow)
 .lineLimit(1)
@@ -480,7 +480,7 @@ ElevatorErrorDatabase.shared.errors(for: ble.cabinetType).map { $0.code }.max() 
 }
 private func errorTitleText(_ err: ElevatorErrorDetail) -> String {
 let codeText: String = String(format: "%03d", err.code)
-return "(err.errorName) [(codeText)]"
+return "\(err.errorName) [\(codeText)]"
 }
 private var errorGuideButton: some View {
 let title: String = showErrorGuide ? tr("Ẩn sửa lỗi", "Hide fix") : tr("Hiện sửa lỗi", "Show fix")

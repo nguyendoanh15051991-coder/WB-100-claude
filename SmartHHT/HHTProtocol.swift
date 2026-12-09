@@ -402,7 +402,7 @@ let s2 = makeSeed(r2, r3)
 return Data([r0, r1, s1.0, s1.1, r2, r3, s2.0, s2.1])
 }
 static func verifySession(_ data: Data) -> Bool {
-let bytes = UInt8
+let bytes = [UInt8](data)
 guard bytes.count >= 8 else { return false }
 for offset in 0...(bytes.count - 8) {
 let s1 = makeSeed(bytes[offset], bytes[offset + 1])
