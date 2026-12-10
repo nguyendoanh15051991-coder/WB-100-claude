@@ -577,7 +577,7 @@ let cleanRow3Name = row3.uppercased()
 .replacingOccurrences(of: #"^\([0-9]+\)"#, with: "", options: .regularExpression)
 .trimmingCharacters(in: .whitespaces)
 func norm(_ t: String) -> String {
-t.uppercased().replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "", with: "")
+    t.uppercased().replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
 }
 let lcdName = norm(cleanRow3Name)
 historyScreenComplete = lcdName.hasPrefix("ER") && historyCode != nil
@@ -609,7 +609,7 @@ add(match)
 for row in [row2, row3, row4] {
 let upper = row.uppercased().trimmingCharacters(in: .whitespaces)
 if upper.range(of: #"^\([0-9]+\)"#, options: .regularExpression) != nil { continue }
-if let bRange = upper.range(of: #"\([0-9]1,3\)"#, options: .regularExpression) {
+if let bRange = upper.range(of: #"\[\s*[0-9]{1,3}\s*\]"#, options: .regularExpression) {
 let digits = upper[bRange].filter { $0.isNumber }
 guard let num = Int(digits) else { continue }
 let namePart = String(upper[..<bRange.lowerBound])
@@ -619,7 +619,7 @@ let namePart = String(upper[..<bRange.lowerBound])
 .trimmingCharacters(in: .whitespaces)
 if !namePart.isEmpty {
 let fullLcdSignature = namePart + " [" + String(format: "%03d", num) + "]"
-let cleanLcdSig = fullLcdSignature.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "", with: "")
+let cleanLcdSig = fullLcdSignature.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
 if let match = db.first(where: {
 let dbSig = $0.errorName.uppercased() + " [" + String(format: "%03d", $0.code) + "]"
 let cleanDbSig = dbSig.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
@@ -653,7 +653,7 @@ self.detectedError = candidates[0]
 }
 private func autoClearFixedError(line1: String, rows: [String]) {
 let isStatusScreen = line1.range(of: #"[0-9]{2}:[0-9]{2}:[0-9]{2}"#, options: .regularExpression) != nil
-let errorPattern = #"(^|[^A-Z])ER_|\(*[0-9]1,3*\)"#
+let errorPattern = #"(^|[^A-Z])ER_|\[\s*[0-9]{1,3}\s*\]"#
 let specialGT = ["HOIST SAFETY", "DISABLE_AUTO", "GOV_TRIP_CTRL", "INSPECTION_SWITCH_ON", "BKS_OFF_DETECT"]
 let hasErrorText = rows.contains { row in
 let upper = row.uppercased()
@@ -805,10 +805,10 @@ if let num = Int(q), let match = db.first(where: { $0.code == num }) {
 detectedError = match
 return
 }
-let cleanQ = q.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "", with: "")
+let cleanQ = q.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
 if let match = db.first(where: {
-!$0.isUpdating &&
-$0.errorName.uppercased().replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "", with: "").contains(cleanQ)
+    !$0.isUpdating &&
+    $0.errorName.uppercased().replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "").contains(cleanQ)
 }) {
 detectedError = match
 }
@@ -939,18 +939,21 @@ func touchUpHHTKey(_ keyCode: UInt8) {
     }
 }
 func releaseAllKeys() {
-bleQueue.async {
-self.isFingerDown = false
-self.currentKey = HyundaiHHTProtocol.keyNUL
-self.tapQueue.removeAll()
-if self.handshakePhase == .established {
-if self.useTapKeys {
-self.sendNulByte()
-} else {
-self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
-}
-}
-}
+    bleQueue.async {
+        self.isFingerDown = false
+        self.currentKey = HyundaiHHTProtocol.keyNUL
+        self.tapQueue.removeAll()
+        if self.handshakePhase == .established {
+            if self.selectedBoard == .etc {
+                self.txQueue.removeAll()
+            }
+            if self.useTapKeys {
+                self.sendNulByte()
+            } else {
+                self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
+            }
+        }
+    }
 }
 private func sendTapIfAllowed() {
 guard useTapKeys, handshakePhase == .established,
