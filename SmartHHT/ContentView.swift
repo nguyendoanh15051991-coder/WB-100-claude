@@ -1073,5 +1073,4 @@ private func applyBoardSelection(_ board: SelectedBoardType) {
     ctcOperation = nil
     selectedSignal = nil
 }
-}
-}
+
