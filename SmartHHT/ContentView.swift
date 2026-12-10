@@ -17,11 +17,11 @@ struct ContentView: View {
     @State private var flashLCD = false
     @State private var selectedSignal: SelectedIOSignal?
     @State private var showErrorGuide = false
-    // Tab ẩn/hiện, app nhớ lựa chọn cho lần mở sau
-    @AppStorage("showGPIOPanel") private var showGPIO = true
-    @AppStorage("showErrorPanel") private var showError = true
+    // Mặc định ban đầu không tích chọn tab nào
+    @State private var showGPIO = false
+    @State private var showError = false
     // Tab CTC (tủ cửa): chọn thì GPIO tự ẩn, TROUBLE vẫn dùng được
-    @AppStorage("showCTCPanel") private var showCTC = false
+    @State private var showCTC = false
     @State private var ctcOperation: CTCOperation? = nil
     // Mô phỏng cửa: "auto" = chỉ hiện khi thang chạy auto, "always" = luôn hiện, "off" = ẩn
     @AppStorage("doorSimMode") private var doorSimMode: String = "auto"
@@ -119,8 +119,13 @@ struct ContentView: View {
         .onChange(of: ble.isConnected) { connected in
             if !connected {
                 isKeypadUnlocked = false
-                ble.clearGroupParam()
-                ble.clearLiftSim()
+                showGPIO = false
+                showError = false
+                showCTC = false
+                ctcOperation = nil
+                selectedSignal = nil
+                showErrorGuide = false
+                ble.resetAllSpecs()
             }
         }
     }
@@ -222,10 +227,12 @@ struct ContentView: View {
             Text(title)
                 .font(.system(size: titleSize, weight: .heavy, design: .monospaced))
                 .foregroundColor(.yellow)
-            Spacer(minLength: 0)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            Spacer(minLength: 4)
+            cabinetSelectorControl
         }
     }
-
     private var ctcButtonsRow: some View {
         HStack(spacing: 6) {
             ctcOperationButton(title: "Open Operation", operation: .open)
@@ -238,46 +245,46 @@ struct ContentView: View {
         if let op = ctcOperation {
             let items: [CTCGuideItem] = CTCOperationGuide.items(cabinet: cabinet, operation: op)
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(0..<items.count) { index in 
-                    ctcGuideItemView(items[index])
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    ctcGuideItemView(item)
                 }
             }
         } else {
             let hint: String = tr("Chọn Open Operation hoặc Close Operation để xem cách chỉnh thông số cửa.",
-"Choose Open Operation or Close Operation to see the door parameter adjustments.")
-let hintSize: CGFloat = 10.5 * textScale
-Text(hint)
-.font(.system(size: hintSize))
-.foregroundColor(.gray)
-}
-}
-private func ctcGuideItemView(_ item: CTCGuideItem) -> some View {
-let paths: [String] = lang == .vi ? item.pathsVI : item.pathsEN
-let headline: String = "- " + tr(item.titleVI, item.titleEN)
-let headSize: CGFloat = 10.5 * textScale
-let pathSize: CGFloat = 10 * textScale
-return VStack(alignment: .leading, spacing: 2) {
-Text(headline)
-.font(.system(size: headSize, weight: .bold))
-.foregroundColor(.white.opacity(0.95))
-.fixedSize(horizontal: false, vertical: true)
-ForEach(0..<paths.count) { i in
-Text(paths[i])
-.font(.system(size: pathSize, design: .monospaced))
-.foregroundColor(.cyan)
-.fixedSize(horizontal: false, vertical: true)
-.padding(.leading, 8)
-}
-}
-}
-private func ctcOperationButton(title: String, operation: CTCOperation) -> some View {
-let isOn = ctcOperation == operation
-return Button(action: {
-UIImpactFeedbackGenerator(style: .light).impactOccurred()
-withAnimation(.easeInOut(duration: 0.15)) {
-ctcOperation = isOn ? nil : operation
-}
-}) {
+                                  "Choose Open Operation or Close Operation to see the door parameter adjustments.")
+            let hintSize: CGFloat = 10.5 * textScale
+            Text(hint)
+                .font(.system(size: hintSize))
+                .foregroundColor(.gray)
+        }
+    }
+
+    private func ctcGuideItemView(_ item: CTCGuideItem) -> some View {
+        let paths: [String] = lang == .vi ? item.pathsVI : item.pathsEN
+        let headline: String = "- " + tr(item.titleVI, item.titleEN)
+        let headSize: CGFloat = 10.5 * textScale
+        let pathSize: CGFloat = 10 * textScale
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(headline)
+                .font(.system(size: headSize, weight: .bold))
+                .foregroundColor(.white.opacity(0.95))
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(Array(paths.enumerated()), id: \.offset) { _, path in
+                Text(path)
+                    .font(.system(size: pathSize, design: .monospaced))
+                    .foregroundColor(.cyan)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 8)
+            }
+        }
+    }
+
+    private func ctcOperationButton(title: String, operation: CTCOperation) -> some View {
+        let isOn = ctcOperation == operation
+        return Button(action: {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            ctcOperation = isOn ? nil : operation
+        }) {
 Text(title)
 .font(.system(size: 11 * textScale, weight: .bold))
 .lineLimit(1)
@@ -788,39 +795,22 @@ RoundedRectangle(cornerRadius: 12)
 .padding(.horizontal, 12)
 }
 private var infoCardHeader: some View {
-HStack(spacing: 6) {
-Text(tr("DỰ ÁN:", "PROJECT:"))
-.font(.system(size: 11, weight: .semibold, design: .monospaced))
-.foregroundColor(.gray)
-Text(ble.projectNo)
-.font(.system(size: 11.5, weight: .bold, design: .monospaced))
-.foregroundColor(ble.projectNo == "--" ? Color.gray.opacity(0.5) : Color.green)
-.lineLimit(1)
-Spacer(minLength: 4)
-if showGPIO {
-cabinetSelectorControl
-}
-Button(action: {
-let generator = UIImpactFeedbackGenerator(style: .medium)
-generator.impactOccurred()
-ble.resetAllSpecs()
-selectedSignal = nil
-}) {
-HStack(spacing: 2) {
-Image(systemName: "arrow.counterclockwise")
-Text(tr("Đặt lại", "Reset"))
-}
-.font(.system(size: 10, weight: .semibold))
-.foregroundColor(.orange.opacity(0.9))
-.padding(.horizontal, 6)
-.padding(.vertical, 3)
-.background(Color.white.opacity(0.08))
-.cornerRadius(5)
-}
-}
-.padding(.horizontal, 10)
-.padding(.top, 6)
-.padding(.bottom, 4)
+    HStack(spacing: 6) {
+        Text(tr("DỰ ÁN:", "PROJECT:"))
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            .foregroundColor(.gray)
+        Text(ble.projectNo)
+            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+            .foregroundColor(ble.projectNo == "--" ? Color.gray.opacity(0.5) : Color.green)
+            .lineLimit(1)
+        Spacer(minLength: 4)
+        if showGPIO {
+            cabinetSelectorControl
+        }
+    }
+    .padding(.horizontal, 10)
+    .padding(.top, 6)
+    .padding(.bottom, 4)
 }
 private var cabinetSelectorControl: some View {
 HStack(spacing: 2) {
@@ -1077,14 +1067,11 @@ pendingDevice = nil
 }
 }
 private func applyBoardSelection(_ board: SelectedBoardType) {
-switch board {
-case .wbvf, .gsp:
-showGPIO = true
-showError = true
-showCTC = false
-case .etc:
-showCTC = true
-showGPIO = false
+    showGPIO = false
+    showError = false
+    showCTC = false
+    ctcOperation = nil
+    selectedSignal = nil
 }
 }
 }

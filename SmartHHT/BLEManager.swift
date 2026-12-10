@@ -332,9 +332,13 @@ peripheral.setNotifyValue(true, for: char)
 }
 }
 if self.writeCharacteristic != nil && self.readCharacteristic != nil && self.handshakePhase == .idle {
-self.bleQueue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-self?.startHyundaiHandshake()
-}
+    if self.selectedBoard == .etc {
+        self.finishHandshakeAndStartLoop()
+    } else {
+        self.bleQueue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            self?.startHyundaiHandshake()
+        }
+    }
 }
 }
 // MARK: - Quy trình bắt tay chuẩn Android (Gộp tự động WBVF -> WBVF2)
@@ -415,30 +419,28 @@ let waitTime: TimeInterval = (pcbTryStep + 1 < indices.count) ? 0.50 : 0.60
 bleQueue.asyncAfter(deadline: .now() + waitTime, execute: work)
 }
 private func finishHandshakeAndStartLoop() {
-handshakeTimeoutWork?.cancel()
-handshakeTimeoutWork = nil
-handshakeBuffer = Data()
-handshakePhase = .established
-useTapKeys = (selectedBoard == .etc)
-tapQueue.removeAll()
-nulSinceKey = 99
-setLCD(l1: "CONNECTED TO BOARD  ", l2: "WAITING LCD DATA... ", l3: "                    ", l4: "                    ")
-enqueueWrite(HyundaiHHTProtocol.keyNUL)
-if enableHeartbeat {
-startHeartbeat()
-}
+    handshakeTimeoutWork?.cancel()
+    handshakeTimeoutWork = nil
+    handshakeBuffer = Data()
+    handshakePhase = .established
+    useTapKeys = (selectedBoard == .etc)
+    tapQueue.removeAll()
+    nulSinceKey = 99
+    setLCD(l1: "CONNECTED TO BOARD  ", l2: "WAITING LCD DATA... ", l3: "                    ", l4: "                    ")
+    if selectedBoard != .etc {
+        enqueueWrite(HyundaiHHTProtocol.keyNUL)
+        if enableHeartbeat {
+            startHeartbeat()
+        }
+    }
 }
 func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-guard let data = characteristic.value, !data.isEmpty else { return }
-if self.handshakePhase != .established {
-self.handleHandshakeRX(data)
-return
-}
-if self.selectedBoard == .etc {
-self.rxPending.append(data)
-} else {
-self.parseHyundaiStream(data)
-}
+    guard let data = characteristic.value, !data.isEmpty else { return }
+    if self.handshakePhase != .established {
+        self.handleHandshakeRX(data)
+        return
+    }
+    self.parseHyundaiStream(data)
 }
 func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
 self.writeInFlight = false
@@ -893,27 +895,32 @@ caretY = 0
 }
 // MARK: - Điều khiển phím (khóa cứng theo Board đã chọn, dùng 1 bộ mã hex 0x01/0x02/0x04/0x08)
 func touchDownHHTKey(_ keyCode: UInt8) {
-hapticGenerator.impactOccurred()
-hapticGenerator.prepare()
-bleQueue.async {
-guard self.writeCharacteristic != nil else { return }
-if self.isFingerDown && self.currentKey != keyCode { return }
-self.isFingerDown = true
-self.currentKey = keyCode
-self.keyDownTimestamp = Date()
-if self.useTapKeys && self.handshakePhase == .established {
-if self.tapQueue.count < 4 { self.tapQueue.append(keyCode) }
-self.sendTapIfAllowed()
-}
-}
+    hapticGenerator.impactOccurred()
+    hapticGenerator.prepare()
+    bleQueue.async {
+        guard self.writeCharacteristic != nil else { return }
+        if self.isFingerDown && self.currentKey != keyCode { return }
+        self.isFingerDown = true
+        self.currentKey = keyCode
+        self.keyDownTimestamp = Date()
+        if self.selectedBoard == .etc && self.handshakePhase == .established {
+            self.enqueueWrite(keyCode)
+        }
+    }
 }
 func touchUpHHTKey(_ keyCode: UInt8) {
-bleQueue.async {
-guard self.isFingerDown else { return }
-if self.currentKey == keyCode {
-self.isFingerDown = false
-}
-}
+    bleQueue.async {
+        guard self.isFingerDown else { return }
+        if self.currentKey == keyCode {
+            self.isFingerDown = false
+            if self.selectedBoard == .etc {
+                self.currentKey = HyundaiHHTProtocol.keyNUL
+                if self.handshakePhase == .established {
+                    self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
+                }
+            }
+        }
+    }
 }
 func releaseAllKeys() {
 bleQueue.async {
