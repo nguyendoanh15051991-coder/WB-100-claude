@@ -235,17 +235,38 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     }
 
     func connect(to peripheral: CBPeripheral, board: SelectedBoardType) {
-        stopScan()
-        updateUI {
-            self.selectedBoard = board
-            self.cabinetType = (board == .gsp) ? .gt : .wb
-            self.statusText = "Connecting (" + board.rawValue + ")..."
-        }
         bleQueue.async {
+            self.centralManager.stopScan()
+            self.stopTimers()
+            
+            if let old = self.connectedPeripheral {
+                old.delegate = nil
+                if old.state == .connected || old.state == .connecting {
+                    self.centralManager.cancelPeripheralConnection(old)
+                }
+            }
+            
+            self.handshakePhase = .idle
+            self.handshakeBuffer = Data()
+            self.writeCharacteristic = nil
+            self.readCharacteristic = nil
+            self.txQueue.removeAll()
+            self.writeInFlight = false
+            self.rxPending = Data()
+            self.isStreaming = false
+            
             self.selectedBoard = board
-            self.useTapKeys = (board == .etc)
+            self.useTapKeys = false
             self.connectedPeripheral = peripheral
-            self.connectedPeripheral?.delegate = self
+            peripheral.delegate = self
+            
+            self.updateUI {
+                self.isScanning = false
+                self.selectedBoard = board
+                self.cabinetType = (board == .gsp) ? .gt : .wb
+                self.statusText = "Connecting (" + board.rawValue + ")..."
+            }
+            
             self.centralManager.connect(peripheral, options: nil)
         }
     }
@@ -261,40 +282,44 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-self.isStreaming = true
-self.handshakePhase = .idle
-self.handshakeBuffer = Data()
-self.useTapKeys = (self.selectedBoard == .etc)
-self.clearScreenBuffer()
-self.resetAllSpecs()
-self.setLCD(l1: "CONNECTED TO BOARD  ", l2: "AUTHENTICATING...   ", l3: "                    ", l4: "                    ")
-updateUI {
-self.isConnected = true
-self.statusText = (peripheral.name ?? "BLE") + " [" + self.selectedBoard.rawValue + "]"
-}
-peripheral.readRSSI()
-self.startRSSITimer()
-peripheral.discoverServices([
-HyundaiHHTProtocol.hm10Service,
-HyundaiHHTProtocol.bt24AltService,
-HyundaiHHTProtocol.rn4870Service,
-HyundaiHHTProtocol.nrfService
-])
-}
-func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-self.stopTimers()
-self.handshakePhase = .idle
-self.handshakeBuffer = Data()
-self.writeCharacteristic = nil
-self.readCharacteristic = nil
-self.isStreaming = false
-self.setLCD(l1: "DISCONNECTED!       ", l2: "CHECK BLE MODULE    ", l3: "                    ", l4: "                    ")
-updateUI {
-self.isConnected = false
-self.currentRSSI = 0
-self.statusText = "Offline"
-}
-}
+        self.isStreaming = true
+        self.handshakePhase = .idle
+        self.handshakeBuffer = Data()
+        self.useTapKeys = false
+        self.clearScreenBuffer()
+        self.resetAllSpecs()
+        self.setLCD(l1: "CONNECTED TO BOARD  ", l2: "AUTHENTICATING...   ", l3: "                    ", l4: "                    ")
+        updateUI {
+            self.isConnected = true
+            self.statusText = (peripheral.name ?? "BLE") + " [" + self.selectedBoard.rawValue + "]"
+        }
+        peripheral.readRSSI()
+        self.startRSSITimer()
+        peripheral.discoverServices([
+            HyundaiHHTProtocol.hm10Service,
+            HyundaiHHTProtocol.bt24AltService,
+            HyundaiHHTProtocol.rn4870Service,
+            HyundaiHHTProtocol.nrfService
+        ])
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        guard peripheral.identifier == self.connectedPeripheral?.identifier else { return }
+        self.stopTimers()
+        self.handshakePhase = .idle
+        self.handshakeBuffer = Data()
+        self.writeCharacteristic = nil
+        self.readCharacteristic = nil
+        self.connectedPeripheral?.delegate = nil
+        self.connectedPeripheral = nil
+        self.isStreaming = false
+        self.setLCD(l1: "DISCONNECTED!       ", l2: "CHECK BLE MODULE    ", l3: "                    ", l4: "                    ")
+        updateUI {
+            self.isConnected = false
+            self.currentRSSI = 0
+            self.statusText = "Offline"
+        }
+    }
 func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
 let val = RSSI.intValue
 if error == nil && val != 127 {
@@ -332,98 +357,89 @@ peripheral.setNotifyValue(true, for: char)
 }
 }
 if self.writeCharacteristic != nil && self.readCharacteristic != nil && self.handshakePhase == .idle {
-    if self.selectedBoard == .etc {
-        self.finishHandshakeAndStartLoop()
-    } else {
-        self.bleQueue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            self?.startHyundaiHandshake()
-        }
+    self.bleQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+        self?.startHyundaiHandshake()
     }
 }
 }
 // MARK: - Quy trình bắt tay chuẩn Android (Gộp tự động WBVF -> WBVF2)
 private func startHyundaiHandshake() {
-guard isStreaming, writeCharacteristic != nil else { return }
-handshakePhase = .waitingSessionVerify
-handshakeBuffer = Data()
-let challenge = HyundaiHHTProtocol.makeSession()
-enqueuePacket(challenge)
-handshakeTimeoutWork?.cancel()
-let timeoutWork = DispatchWorkItem { [weak self] in
-guard let self = self, self.handshakePhase == .waitingSessionVerify else { return }
-self.finishHandshakeAndStartLoop()
-}
-handshakeTimeoutWork = timeoutWork
-bleQueue.asyncAfter(deadline: .now() + 0.45, execute: timeoutWork)
+    guard isStreaming, writeCharacteristic != nil else { return }
+    handshakePhase = .waitingSessionVerify
+    handshakeBuffer = Data()
+    let challenge = HyundaiHHTProtocol.makeSession()
+    enqueuePacket(challenge)
+    handshakeTimeoutWork?.cancel()
+    let timeoutWork = DispatchWorkItem { [weak self] in
+        guard let self = self, self.handshakePhase == .waitingSessionVerify else { return }
+        self.finishHandshakeAndStartLoop()
+    }
+    handshakeTimeoutWork = timeoutWork
+    bleQueue.asyncAfter(deadline: .now() + 0.45, execute: timeoutWork)
 }
 private func handleHandshakeRX(_ data: Data) {
-handshakeBuffer.append(data)
-if handshakePhase == .waitingSessionVerify {
-if HyundaiHHTProtocol.verifySession(handshakeBuffer) {
-handshakeTimeoutWork?.cancel()
-handshakeBuffer = Data()
-enqueuePacket(Data([0x4F, 0x4B]))
-if self.selectedBoard == .etc {
-bleQueue.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-self?.finishHandshakeAndStartLoop()
-}
-} else {
-handshakePhase = .waitingPcbInfo
-bleQueue.asyncAfter(deadline: .now() + 0.11) { [weak self] in
-guard let self = self, self.handshakePhase == .waitingPcbInfo else { return }
-self.sendSelectedPcbInfo()
-}
-}
-}
-} else if handshakePhase == .waitingPcbInfo {
-if let wbMainRange = handshakeBuffer.range(of: Data("WBMAIN".utf8)) {
-let startIdx = wbMainRange.lowerBound
-if handshakeBuffer.count >= startIdx + 28 {
-let infoPacket = handshakeBuffer.subdata(in: startIdx..<(startIdx + 28))
-let projBytes = infoPacket.subdata(in: 6..<16).filter { $0 >= 0x21 && $0 <= 0x7E }
-if let projStr = String(data: Data(projBytes), encoding: .ascii),
-!projStr.isEmpty {
-updateUI {
-if self.projectNo == "--" {
-self.projectNo = projStr
-}
-}
-}
-handshakeTimeoutWork?.cancel()
-finishHandshakeAndStartLoop()
-}
-}
-}
+    handshakeBuffer.append(data)
+    if handshakePhase == .waitingSessionVerify {
+        if HyundaiHHTProtocol.verifySession(handshakeBuffer) {
+            handshakeTimeoutWork?.cancel()
+            handshakeBuffer = Data()
+            enqueuePacket(Data([0x4F, 0x4B]))
+            handshakePhase = .waitingPcbInfo
+            bleQueue.asyncAfter(deadline: .now() + 0.11) { [weak self] in
+                guard let self = self, self.handshakePhase == .waitingPcbInfo else { return }
+                self.sendSelectedPcbInfo()
+            }
+        }
+    } else if handshakePhase == .waitingPcbInfo {
+        if let wbMainRange = handshakeBuffer.range(of: Data("WBMAIN".utf8)) {
+            let startIdx = wbMainRange.lowerBound
+            if handshakeBuffer.count >= startIdx + 28 {
+                let infoPacket = handshakeBuffer.subdata(in: startIdx..<(startIdx + 28))
+                let projBytes = infoPacket.subdata(in: 6..<16).filter { $0 >= 0x21 && $0 <= 0x7E }
+                if let projStr = String(data: Data(projBytes), encoding: .ascii),
+                   !projStr.isEmpty {
+                    updateUI {
+                        if self.projectNo == "--" {
+                            self.projectNo = projStr
+                        }
+                    }
+                }
+                handshakeTimeoutWork?.cancel()
+                finishHandshakeAndStartLoop()
+            }
+        }
+    }
 }
 private func sendSelectedPcbInfo() {
-pcbTryStep = 0
-sendNextPcbAttempt()
+    pcbTryStep = 0
+    sendNextPcbAttempt()
 }
 private func sendNextPcbAttempt() {
-guard handshakePhase == .waitingPcbInfo else { return }
-let indices = selectedBoard.pcbCodeIndices
-guard pcbTryStep < indices.count else {
-finishHandshakeAndStartLoop()
-return
-}
-let codeIndex = indices[pcbTryStep]
-enqueuePacket(HyundaiHHTProtocol.pcbHandshakePacket(index: codeIndex))
-handshakeTimeoutWork?.cancel()
-let work = DispatchWorkItem { [weak self] in
-guard let self = self, self.handshakePhase == .waitingPcbInfo else { return }
-self.pcbTryStep += 1
-self.sendNextPcbAttempt()
-}
-handshakeTimeoutWork = work
-let waitTime: TimeInterval = (pcbTryStep + 1 < indices.count) ? 0.50 : 0.60
-bleQueue.asyncAfter(deadline: .now() + waitTime, execute: work)
+    guard handshakePhase == .waitingPcbInfo else { return }
+    let indices = selectedBoard.pcbCodeIndices
+    guard pcbTryStep < indices.count else {
+        finishHandshakeAndStartLoop()
+        return
+    }
+    handshakeBuffer = Data()
+    let codeIndex = indices[pcbTryStep]
+    enqueuePacket(HyundaiHHTProtocol.pcbHandshakePacket(index: codeIndex))
+    handshakeTimeoutWork?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+        guard let self = self, self.handshakePhase == .waitingPcbInfo else { return }
+        self.pcbTryStep += 1
+        self.sendNextPcbAttempt()
+    }
+    handshakeTimeoutWork = work
+    let waitTime: TimeInterval = (pcbTryStep + 1 < indices.count) ? 0.85 : 1.0
+    bleQueue.asyncAfter(deadline: .now() + waitTime, execute: work)
 }
 private func finishHandshakeAndStartLoop() {
     handshakeTimeoutWork?.cancel()
     handshakeTimeoutWork = nil
     handshakeBuffer = Data()
     handshakePhase = .established
-    useTapKeys = (selectedBoard == .etc)
+    useTapKeys = false
     tapQueue.removeAll()
     nulSinceKey = 99
     setLCD(l1: "CONNECTED TO BOARD  ", l2: "WAITING LCD DATA... ", l3: "                    ", l4: "                    ")

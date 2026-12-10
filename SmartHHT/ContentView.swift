@@ -915,14 +915,15 @@ ble.releaseAllKeys()
 }
 }
 private func toggleScan() {
-if ble.isConnected {
-ble.disconnect()
-} else {
-ble.startScan()
-DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-showDeviceSheet = true
-}
-}
+    if ble.isConnected {
+        ble.disconnect()
+    } else {
+        pendingDevice = nil
+        ble.startScan()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            showDeviceSheet = true
+        }
+    }
 }
 private func toggleRecording() {
 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -1014,57 +1015,88 @@ onPressUp: { ble.touchUpHHTKey(HyundaiHHTProtocol.keyENT) }
 .padding(.horizontal, 12)
 .padding(.bottom, 10)
 }
-// Chọn Board ngay khi chạm vào module BLE trong danh sách quét
+// Hiển thị nút chọn Board ngay bên dưới thiết bị để tránh lỗi kẹt giao diện SwiftUI
 private var devicePickerSheet: some View {
-NavigationView {
-List(ble.discoveredDevices) { item in
-Button(action: {
-pendingDevice = item
-}) {
-HStack {
-Image(systemName: "antenna.radiowaves.left.and.right")
-.foregroundColor(.blue)
-VStack(alignment: .leading) {
-Text(item.name)
-.fontWeight(.semibold)
-Text(item.id.uuidString)
-.font(.caption2)
-.foregroundColor(.gray)
-}
-Spacer()
-SignalBarsView(rssi: item.rssi)
-}
-}
-}
-.navigationTitle(tr("Chọn bo BLE", "Select BLE Board"))
-.toolbar {
-ToolbarItem(placement: .navigationBarTrailing) {
-Button(tr("Quét lại", "Rescan")) { ble.startScan() }
-}
-}
-.confirmationDialog(
-tr("Chọn loại Board đang cắm", "Select Connected Board"),
-isPresented: Binding(
-get: { pendingDevice != nil },
-set: { if !$0 { pendingDevice = nil } }
-),
-titleVisibility: .visible
-) {
-ForEach(SelectedBoardType.allCases) { board in
-Button(board.rawValue) {
-if let device = pendingDevice {
-applyBoardSelection(board)
-ble.connect(to: device.peripheral, board: board)
-pendingDevice = nil
-showDeviceSheet = false
-}
-}
-}
-Button(tr("Hủy", "Cancel"), role: .cancel) {
-pendingDevice = nil
-}
-}
-}
+    NavigationView {
+        List(ble.discoveredDevices) { item in
+            VStack(alignment: .leading, spacing: 10) {
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        if pendingDevice?.id == item.id {
+                            pendingDevice = nil
+                        } else {
+                            pendingDevice = item
+                        }
+                    }
+                }) {
+                    HStack {
+                        Image(systemName: "antenna.radiowaves.left.and.right")
+                            .foregroundColor(.blue)
+                        VStack(alignment: .leading) {
+                            Text(item.name)
+                                .fontWeight(.semibold)
+                                .foregroundColor(.primary)
+                            Text(item.id.uuidString)
+                                .font(.caption2)
+                                .foregroundColor(.gray)
+                        }
+                        Spacer()
+                        SignalBarsView(rssi: item.rssi)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                if pendingDevice?.id == item.id {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(tr("Chọn loại Board đang cắm:", "Select Connected Board:"))
+                            .font(.caption.bold())
+                            .foregroundColor(.secondary)
+                        
+                        ForEach(SelectedBoardType.allCases) { board in
+                            Button(action: {
+                                let targetPeripheral = item.peripheral
+                                applyBoardSelection(board)
+                                pendingDevice = nil
+                                showDeviceSheet = false
+                                ble.connect(to: targetPeripheral, board: board)
+                            }) {
+                                Text(board.rawValue)
+                                    .font(.system(size: 13, weight: .bold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 9)
+                                    .background(Color.blue.opacity(0.15))
+                                    .foregroundColor(.blue)
+                                    .cornerRadius(8)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+            }
+            .padding(.vertical, 4)
+        }
+        .navigationTitle(tr("Chọn bo BLE", "Select BLE Board"))
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button(tr("Quét lại", "Rescan")) {
+                    pendingDevice = nil
+                    ble.startScan()
+                }
+            }
+            ToolbarItem(placement: .navigationBarLeading) {
+                Button(tr("Đóng", "Close")) {
+                    pendingDevice = nil
+                    showDeviceSheet = false
+                }
+            }
+        }
+        .onAppear {
+            if ble.discoveredDevices.count == 1 {
+                pendingDevice = ble.discoveredDevices.first
+            }
+        }
+    }
 }
 private func applyBoardSelection(_ board: SelectedBoardType) {
     showGPIO = false

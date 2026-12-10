@@ -17,7 +17,7 @@ enum SelectedBoardType: String, CaseIterable, Identifiable {
         switch self {
         case .wbvf: return [0, 2] // Thử WBVF (0) trước, sau 500ms chưa có phản hồi thì gửi tiếp WBVF2 (2)
         case .gsp:  return [1]    // Gửi thẳng GSP / GT (1)
-        case .etc:  return []     // Bỏ qua hoàn toàn 22-byte
+        case .etc:  return [0, 2] // Dùng bộ mã WBVF để bắt tay mở cổng giao tiếp
         }
     }
 }
