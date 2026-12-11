@@ -101,6 +101,9 @@ struct ContentView: View {
                     signalExplanationBanner(sig)
                 }
             }
+            if ble.txMonitorEnabled {
+                txMonitorView
+            }
             keypadView
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -753,6 +756,12 @@ Button(action: toggleKeypadLock) {
 Label(isKeypadUnlocked ? tr("Khóa phím", "Lock keypad") : tr("Mở khóa phím", "Unlock keypad"),
 systemImage: isKeypadUnlocked ? "lock.fill" : "lock.open.fill")
 }
+Toggle(isOn: Binding(get: { ble.txMonitorEnabled }, set: { ble.setTxMonitor($0) })) {
+Label(tr("Theo dõi byte gửi/nhận", "Byte monitor (TX/RX)"), systemImage: "list.bullet.rectangle")
+}
+Toggle(isOn: Binding(get: { ble.etcIdleNulEnabled }, set: { ble.setEtcIdleNul($0) })) {
+Label(tr("ETC: gửi NUL nền (không dùng cho HRGC)", "ETC: idle NUL (not for HRGC)"), systemImage: "waveform.path")
+}
 Divider()
 Picker(selection: $doorSimMode) {
 Label(tr("Tự động (khi chạy auto)", "Automatic (auto run)"), systemImage: "wand.and.stars").tag("auto")
@@ -976,6 +985,23 @@ flashLCD = false
 }
 sharedItem = SharedMediaItem(item: image)
 }
+}
+private var txMonitorView: some View {
+VStack(alignment: .leading, spacing: 1) {
+ForEach(Array(ble.txMonitorLines.enumerated()), id: \.offset) { _, line in
+Text(line)
+.font(.system(size: 9.5, design: .monospaced))
+.foregroundColor(.yellow)
+.lineLimit(1)
+.minimumScaleFactor(0.7)
+}
+}
+.frame(maxWidth: .infinity, alignment: .leading)
+.padding(.horizontal, 8)
+.padding(.vertical, 4)
+.background(Color.black.opacity(0.6))
+.cornerRadius(6)
+.padding(.horizontal, 12)
 }
 private var keypadView: some View {
 HStack(alignment: .center, spacing: 10) {

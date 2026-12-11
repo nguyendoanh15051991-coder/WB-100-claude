@@ -389,7 +389,17 @@ let highByte = UInt8((v3 >> 8) & 0xFF)
 let lowByte = UInt8(v3 & 0xFF)
 return (highByte, lowByte)
 }
-static func makeSession() -> Data {
+/// Chuỗi thử thách an toàn cho tủ HRGC: chương trình `hht` trong tủ coi mọi byte < 0x20 là PHÍM
+    /// (0x01 ESC, 0x02 UP, 0x04 DN, 0x08 ENT) và chỉ bỏ qua byte >= 0x20.
+    /// Chọn lại số ngẫu nhiên cho tới khi cả 8 byte đều >= 0x20.
+    static func makeSessionKeySafe() -> Data {
+        for _ in 0..<200 {
+            let d = makeSession()
+            if d.allSatisfy({ ($0 & 0xE0) != 0 }) { return d }
+        }
+        return makeSession()
+    }
+    static func makeSession() -> Data {
 let r0 = UInt8(truncatingIfNeeded: Int.random(in: 1...256))
 let r1 = UInt8(truncatingIfNeeded: Int.random(in: 1...256))
 let r2 = UInt8(truncatingIfNeeded: Int.random(in: 1...256))

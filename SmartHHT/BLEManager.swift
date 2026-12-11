@@ -120,6 +120,83 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var nulSinceKey = 99
     private let tapMinNulGap = 2
     private let tapHoldRepeatDelay: TimeInterval = 0.5
+    // ETC: mỗi lần bấm gửi ngay 1 gói [KEY,KEY,KEY] (giống Android lặp 3 lần; tủ chỉ xử lý 3 byte cuối mỗi gói)
+    private let etcKeyBurstLength = 3
+    // Công tắc trong menu cài đặt (lưu máy). false (mặc định) = tủ HRGC: sau bắt tay KHÔNG gửi NUL nền.
+    // true = các tủ ETC khác (CTC/DINV...) nếu cần luồng NUL để tủ liên tục đẩy dữ liệu LCD.
+    @Published private(set) var etcIdleNulEnabled: Bool = (UserDefaults.standard.object(forKey: "etcIdleNul") as? Bool) ?? false
+    private var etcIdleNulFlag: Bool = (UserDefaults.standard.object(forKey: "etcIdleNul") as? Bool) ?? false
+    func setEtcIdleNul(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: "etcIdleNul")
+        DispatchQueue.main.async { self.etcIdleNulEnabled = on }
+        bleQueue.async {
+            self.etcIdleNulFlag = on
+            guard self.selectedBoard == .etc, self.handshakePhase == .established, self.enableHeartbeat else { return }
+            if on {
+                if self.heartbeatTimer == nil {
+                    self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
+                    self.startHeartbeat()
+                }
+            } else {
+                self.heartbeatTimer?.cancel()
+                self.heartbeatTimer = nil
+            }
+        }
+    }
+
+    // ===== Màn hình theo dõi byte gửi (TX) / nhận (RX byte < 0x20), bật trong menu cài đặt =====
+    @Published private(set) var txMonitorEnabled = false
+    @Published private(set) var txMonitorLines: [String] = []
+    private var txMonitorFlag = false            // đọc/ghi trên bleQueue
+    private var txMonitorBuffer: [String] = []
+    private var txMonitorNulCount = 0
+    private var txMonitorLowRx: [UInt8: Int] = [:]
+    private var txMonitorFlushScheduled = false
+    private lazy var txMonitorFormatter: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"; return f
+    }()
+    func setTxMonitor(_ on: Bool) {
+        DispatchQueue.main.async {
+            self.txMonitorEnabled = on
+            if !on { self.txMonitorLines = [] }
+        }
+        bleQueue.async {
+            self.txMonitorFlag = on
+            self.txMonitorBuffer.removeAll()
+            self.txMonitorNulCount = 0
+            self.txMonitorLowRx.removeAll()
+            if on { self.scheduleTxMonitorFlush() }
+        }
+    }
+    private func recordTX(_ packet: Data) {
+        guard txMonitorFlag else { return }
+        if packet.allSatisfy({ $0 == 0 }) {
+            txMonitorNulCount += packet.count
+        } else {
+            let hex = packet.map { String(format: "%02X", $0) }.joined(separator: " ")
+            txMonitorBuffer.append(txMonitorFormatter.string(from: Date()) + " TX " + hex)
+            if txMonitorBuffer.count > 7 { txMonitorBuffer.removeFirst() }
+        }
+        scheduleTxMonitorFlush()
+    }
+    private func recordRXLow(_ byte: UInt8) {
+        guard txMonitorFlag, byte != 0, byte < 0x20 else { return }
+        txMonitorLowRx[byte, default: 0] += 1
+    }
+    private func scheduleTxMonitorFlush() {
+        guard txMonitorFlag, !txMonitorFlushScheduled else { return }
+        txMonitorFlushScheduled = true
+        bleQueue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self = self else { return }
+            self.txMonitorFlushScheduled = false
+            guard self.txMonitorFlag else { return }
+            var lines = self.txMonitorBuffer
+            lines.append("TX NUL x" + String(self.txMonitorNulCount))
+            let low = self.txMonitorLowRx.keys.sorted().map { String(format: "%02X", $0) + "x" + String(self.txMonitorLowRx[$0] ?? 0) }.joined(separator: " ")
+            lines.append("RX<0x20: " + (low.isEmpty ? "-" : low))
+            DispatchQueue.main.async { self.txMonitorLines = lines }
+        }
+    }
     private let hapticGenerator = UIImpactFeedbackGenerator(style: .rigid)
 
     override init() {
@@ -367,7 +444,7 @@ private func startHyundaiHandshake() {
     guard isStreaming, writeCharacteristic != nil else { return }
     handshakePhase = .waitingSessionVerify
     handshakeBuffer = Data()
-    let challenge = HyundaiHHTProtocol.makeSession()
+    let challenge = (selectedBoard == .etc) ? HyundaiHHTProtocol.makeSessionKeySafe() : HyundaiHHTProtocol.makeSession()
     enqueuePacket(challenge)
     handshakeTimeoutWork?.cancel()
     let timeoutWork = DispatchWorkItem { [weak self] in
@@ -448,6 +525,9 @@ private func finishHandshakeAndStartLoop() {
         if enableHeartbeat {
             startHeartbeat()
         }
+    } else if etcIdleNulFlag && enableHeartbeat {
+        enqueueWrite(HyundaiHHTProtocol.keyNUL)
+        startHeartbeat()
     }
 }
 func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
@@ -465,6 +545,7 @@ self.pumpWrites()
 private func parseHyundaiStream(_ data: Data) {
 var isUpdated = false
 for byte in data {
+recordRXLow(byte)
 if (byte & 0x80) == 0x80 {
 let posValue = byte & 0x7F
 if let tableIndex = HyundaiHHTProtocol.positionTable.firstIndex(of: posValue) {
@@ -916,11 +997,13 @@ func touchDownHHTKey(_ keyCode: UInt8) {
     bleQueue.async {
         guard self.writeCharacteristic != nil else { return }
         if self.isFingerDown && self.currentKey != keyCode { return }
+        // ETC: mỗi lần chạm chỉ gửi đúng 1 gói, bỏ qua mọi lần gọi lặp khi đang giữ phím
+        if self.selectedBoard == .etc && self.isFingerDown { return }
         self.isFingerDown = true
         self.currentKey = keyCode
         self.keyDownTimestamp = Date()
         if self.selectedBoard == .etc && self.handshakePhase == .established {
-            self.enqueueWrite(keyCode)
+            self.sendEtcKeyBurst(keyCode)
         }
     }
 }
@@ -931,8 +1014,12 @@ func touchUpHHTKey(_ keyCode: UInt8) {
             self.isFingerDown = false
             if self.selectedBoard == .etc {
                 self.currentKey = HyundaiHHTProtocol.keyNUL
+                // Nhả phím: gửi đúng 1 byte NUL sau 60ms (tủ giữ phím tới khi có byte khác)
                 if self.handshakePhase == .established {
-                    self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
+                    self.bleQueue.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                        guard let self = self, !self.isFingerDown else { return }
+                        self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
+                    }
                 }
             }
         }
@@ -954,6 +1041,22 @@ func releaseAllKeys() {
             }
         }
     }
+}
+private func sendEtcKeyBurst(_ key: UInt8) {
+    // Tủ HRGC bỏ qua cả gói nhận nếu cách gói trước < 40ms, nên giữ khoảng cách >= 50ms.
+    let minGap: TimeInterval = 0.05
+    let sinceLast = Date().timeIntervalSince(lastTxTimestamp)
+    if sinceLast < minGap {
+        bleQueue.asyncAfter(deadline: .now() + (minGap - sinceLast)) { [weak self] in
+            self?.sendEtcKeyBurst(key)
+        }
+        return
+    }
+    let bytes = [UInt8](repeating: key, count: etcKeyBurstLength)
+    // Bỏ các gói NUL đang chờ để phím đi trước, rồi chèn gói phím lên đầu hàng đợi.
+    txQueue.removeAll { $0.allSatisfy { $0 == HyundaiHHTProtocol.keyNUL } }
+    txQueue.insert(Data(bytes), at: 0)
+    pumpWrites()
 }
 private func sendTapIfAllowed() {
 guard useTapKeys, handshakePhase == .established,
@@ -1014,6 +1117,16 @@ let pending = rxPending
 rxPending = Data()
 parseHyundaiStream(pending)
 }
+if selectedBoard == .etc {
+if isFingerDown && Date().timeIntervalSince(keyDownTimestamp) > 10.0 {
+isFingerDown = false
+currentKey = HyundaiHHTProtocol.keyNUL
+}
+if etcIdleNulFlag {
+enqueueWrite(HyundaiHHTProtocol.keyNUL)
+}
+return
+}
 if useTapKeys {
 tapProtocolTick()
 return
@@ -1066,6 +1179,7 @@ let peripheral = connectedPeripheral,
 let char = writeCharacteristic else { return }
 let packet = txQueue.removeFirst()
 lastTxTimestamp = Date()
+recordTX(packet)
 if char.properties.contains(.write) {
 writeInFlight = true
 writeInFlightSince = Date()
