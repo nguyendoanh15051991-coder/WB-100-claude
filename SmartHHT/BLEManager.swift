@@ -121,7 +121,15 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private let tapMinNulGap = 2
     private let tapHoldRepeatDelay: TimeInterval = 0.5
     // ETC: mỗi lần bấm gửi ngay 1 gói [KEY,KEY,KEY] (giống Android lặp 3 lần; tủ chỉ xử lý 3 byte cuối mỗi gói)
-    private let etcKeyBurstLength = 3
+    // Độ dài gói phím ETC (1 hoặc 3 byte), lưu máy, áp dụng ngay.
+    @Published private(set) var etcKeyBytes: Int = (UserDefaults.standard.object(forKey: "etcKeyBytes") as? Int) ?? 3
+    private var etcKeyBurstLength: Int = (UserDefaults.standard.object(forKey: "etcKeyBytes") as? Int) ?? 3
+    func setEtcKeyBytes(_ n: Int) {
+        let v = (n == 1) ? 1 : 3
+        UserDefaults.standard.set(v, forKey: "etcKeyBytes")
+        DispatchQueue.main.async { self.etcKeyBytes = v }
+        bleQueue.async { self.etcKeyBurstLength = v }
+    }
     // Công tắc trong menu cài đặt (lưu máy). false (mặc định) = tủ HRGC: sau bắt tay KHÔNG gửi NUL nền.
     // true = các tủ ETC khác (CTC/DINV...) nếu cần luồng NUL để tủ liên tục đẩy dữ liệu LCD.
     @Published private(set) var etcIdleNulEnabled: Bool = (UserDefaults.standard.object(forKey: "etcIdleNul") as? Bool) ?? false
