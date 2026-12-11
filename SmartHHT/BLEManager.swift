@@ -144,6 +144,24 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         }
     }
 
+    // ETC: chọn mã bắt tay 22 byte để thử (áp dụng từ lần kết nối kế tiếp, lưu máy).
+    // 0 = WBVF [0] | 1 = WBVF2 [2] | 2 = GSP [1] | 3 = WBVF rồi WBVF2 [0,2] (như trước)
+    @Published private(set) var etcPcbChoice: Int = (UserDefaults.standard.object(forKey: "etcPcbChoice") as? Int) ?? 3
+    private var etcPcbChoiceFlag: Int = (UserDefaults.standard.object(forKey: "etcPcbChoice") as? Int) ?? 3
+    func setEtcPcbChoice(_ v: Int) {
+        UserDefaults.standard.set(v, forKey: "etcPcbChoice")
+        DispatchQueue.main.async { self.etcPcbChoice = v }
+        bleQueue.async { self.etcPcbChoiceFlag = v }
+    }
+    private var etcPcbIndices: [Int] {
+        switch etcPcbChoiceFlag {
+        case 0: return [0]
+        case 1: return [2]
+        case 2: return [1]
+        default: return [0, 2]
+        }
+    }
+
     // ===== Màn hình theo dõi byte gửi (TX) / nhận (RX byte < 0x20), bật trong menu cài đặt =====
     @Published private(set) var txMonitorEnabled = false
     @Published private(set) var txMonitorLines: [String] = []
@@ -493,7 +511,7 @@ private func sendSelectedPcbInfo() {
 }
 private func sendNextPcbAttempt() {
     guard handshakePhase == .waitingPcbInfo else { return }
-    let indices = selectedBoard.pcbCodeIndices
+    let indices: [Int] = (selectedBoard == .etc) ? etcPcbIndices : selectedBoard.pcbCodeIndices
     guard pcbTryStep < indices.count else {
         finishHandshakeAndStartLoop()
         return

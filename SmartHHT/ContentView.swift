@@ -762,6 +762,15 @@ Label(tr("Theo dõi byte gửi/nhận", "Byte monitor (TX/RX)"), systemImage: "l
 Toggle(isOn: Binding(get: { ble.etcIdleNulEnabled }, set: { ble.setEtcIdleNul($0) })) {
 Label(tr("ETC: gửi NUL nền (không dùng cho HRGC)", "ETC: idle NUL (not for HRGC)"), systemImage: "waveform.path")
 }
+Picker(selection: Binding(get: { ble.etcPcbChoice }, set: { ble.setEtcPcbChoice($0) })) {
+Text("WBVF (00012)").tag(0)
+Text("WBVF2 (00112)").tag(1)
+Text("GSP / GT").tag(2)
+Text("WBVF + WBVF2").tag(3)
+} label: {
+Label(tr("ETC: mã bắt tay (lần kết nối sau)", "ETC: handshake code (next connect)"), systemImage: "number")
+}
+.pickerStyle(.menu)
 Divider()
 Picker(selection: $doorSimMode) {
 Label(tr("Tự động (khi chạy auto)", "Automatic (auto run)"), systemImage: "wand.and.stars").tag("auto")
