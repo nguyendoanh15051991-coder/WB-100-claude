@@ -999,8 +999,8 @@ private var txMonitorView: some View {
 VStack(alignment: .leading, spacing: 1) {
 ForEach(Array(ble.txMonitorLines.enumerated()), id: \.offset) { _, line in
 Text(line)
-.font(.system(size: 9.5, design: .monospaced))
-.foregroundColor(.yellow)
+.font(.system(size: 9, design: .monospaced))
+.foregroundColor(line.contains(" RX") || line.hasPrefix("RX") ? .cyan : .yellow)
 .lineLimit(1)
 .minimumScaleFactor(0.7)
 }

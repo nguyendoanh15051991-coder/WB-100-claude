@@ -167,6 +167,10 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     @Published private(set) var txMonitorLines: [String] = []
     private var txMonitorFlag = false            // đọc/ghi trên bleQueue
     private var txMonitorBuffer: [String] = []
+    private var rxMonitorBuffer: [String] = []
+    private var rxMonitorTotal = 0
+    private let monitorMaxLines = 10
+    private var handshakeNoEcho = false
     private var txMonitorNulCount = 0
     private var txMonitorLowRx: [UInt8: Int] = [:]
     private var txMonitorFlushScheduled = false
@@ -181,6 +185,8 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         bleQueue.async {
             self.txMonitorFlag = on
             self.txMonitorBuffer.removeAll()
+            self.rxMonitorBuffer.removeAll()
+            self.rxMonitorTotal = 0
             self.txMonitorNulCount = 0
             self.txMonitorLowRx.removeAll()
             if on { self.scheduleTxMonitorFlush() }
@@ -193,8 +199,22 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         } else {
             let hex = packet.map { String(format: "%02X", $0) }.joined(separator: " ")
             txMonitorBuffer.append(txMonitorFormatter.string(from: Date()) + " TX " + hex)
-            if txMonitorBuffer.count > 7 { txMonitorBuffer.removeFirst() }
+            if txMonitorBuffer.count > monitorMaxLines { txMonitorBuffer.removeFirst() }
         }
+        scheduleTxMonitorFlush()
+    }
+    // Ghi gói RX: trước khi bắt tay xong ghi tất cả; sau đó chỉ ghi gói có byte 0x01...0x1F (khỏi tràn do luồng LCD)
+    private func recordRXPacket(_ data: Data, established: Bool) {
+        guard txMonitorFlag else { return }
+        rxMonitorTotal += data.count
+        if established && !data.contains(where: { $0 != 0 && $0 < 0x20 }) {
+            scheduleTxMonitorFlush()
+            return
+        }
+        let head = data.prefix(14).map { String(format: "%02X", $0) }.joined(separator: " ")
+        let tail = data.count > 14 ? "…(" + String(data.count) + ")" : ""
+        rxMonitorBuffer.append(txMonitorFormatter.string(from: Date()) + " RX " + head + tail)
+        if rxMonitorBuffer.count > monitorMaxLines { rxMonitorBuffer.removeFirst() }
         scheduleTxMonitorFlush()
     }
     private func recordRXLow(_ byte: UInt8) {
@@ -210,8 +230,9 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             guard self.txMonitorFlag else { return }
             var lines = self.txMonitorBuffer
             lines.append("TX NUL x" + String(self.txMonitorNulCount))
+            lines.append(contentsOf: self.rxMonitorBuffer)
             let low = self.txMonitorLowRx.keys.sorted().map { String(format: "%02X", $0) + "x" + String(self.txMonitorLowRx[$0] ?? 0) }.joined(separator: " ")
-            lines.append("RX<0x20: " + (low.isEmpty ? "-" : low))
+            lines.append("RX<0x20: " + (low.isEmpty ? "-" : low) + "  | RX tổng " + String(self.rxMonitorTotal) + "B")
             DispatchQueue.main.async { self.txMonitorLines = lines }
         }
     }
@@ -462,11 +483,17 @@ private func startHyundaiHandshake() {
     guard isStreaming, writeCharacteristic != nil else { return }
     handshakePhase = .waitingSessionVerify
     handshakeBuffer = Data()
+    handshakeNoEcho = false
+    if txMonitorFlag {
+        txMonitorBuffer.removeAll(); rxMonitorBuffer.removeAll()
+        txMonitorNulCount = 0; rxMonitorTotal = 0; txMonitorLowRx.removeAll()
+    }
     let challenge = (selectedBoard == .etc) ? HyundaiHHTProtocol.makeSessionKeySafe() : HyundaiHHTProtocol.makeSession()
     enqueuePacket(challenge)
     handshakeTimeoutWork?.cancel()
     let timeoutWork = DispatchWorkItem { [weak self] in
         guard let self = self, self.handshakePhase == .waitingSessionVerify else { return }
+        self.handshakeNoEcho = true
         self.finishHandshakeAndStartLoop()
     }
     handshakeTimeoutWork = timeoutWork
@@ -537,7 +564,7 @@ private func finishHandshakeAndStartLoop() {
     useTapKeys = false
     tapQueue.removeAll()
     nulSinceKey = 99
-    setLCD(l1: "CONNECTED TO BOARD  ", l2: "WAITING LCD DATA... ", l3: "                    ", l4: "                    ")
+    setLCD(l1: handshakeNoEcho ? "NO REPLY FROM BOARD " : "CONNECTED TO BOARD  ", l2: "WAITING LCD DATA... ", l3: "                    ", l4: "                    ")
     if selectedBoard != .etc {
         enqueueWrite(HyundaiHHTProtocol.keyNUL)
         if enableHeartbeat {
@@ -550,6 +577,7 @@ private func finishHandshakeAndStartLoop() {
 }
 func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
     guard let data = characteristic.value, !data.isEmpty else { return }
+    self.recordRXPacket(data, established: self.handshakePhase == .established)
     if self.handshakePhase != .established {
         self.handleHandshakeRX(data)
         return
