@@ -759,25 +759,6 @@ systemImage: isKeypadUnlocked ? "lock.fill" : "lock.open.fill")
 Toggle(isOn: Binding(get: { ble.txMonitorEnabled }, set: { ble.setTxMonitor($0) })) {
 Label(tr("Theo dõi byte gửi/nhận", "Byte monitor (TX/RX)"), systemImage: "list.bullet.rectangle")
 }
-Toggle(isOn: Binding(get: { ble.etcIdleNulEnabled }, set: { ble.setEtcIdleNul($0) })) {
-Label(tr("ETC: gửi NUL nền (không dùng cho HRGC)", "ETC: idle NUL (not for HRGC)"), systemImage: "waveform.path")
-}
-Picker(selection: Binding(get: { ble.etcKeyBytes }, set: { ble.setEtcKeyBytes($0) })) {
-Text("1 byte (04)").tag(1)
-Text("3 byte (04 04 04)").tag(3)
-} label: {
-Label(tr("ETC: độ dài gói phím", "ETC: key packet length"), systemImage: "arrow.left.and.right")
-}
-.pickerStyle(.menu)
-Picker(selection: Binding(get: { ble.etcPcbChoice }, set: { ble.setEtcPcbChoice($0) })) {
-Text("WBVF (00012)").tag(0)
-Text("WBVF2 (00112)").tag(1)
-Text("GSP / GT").tag(2)
-Text("WBVF + WBVF2").tag(3)
-} label: {
-Label(tr("ETC: mã bắt tay (lần kết nối sau)", "ETC: handshake code (next connect)"), systemImage: "number")
-}
-.pickerStyle(.menu)
 Divider()
 Picker(selection: $doorSimMode) {
 Label(tr("Tự động (khi chạy auto)", "Automatic (auto run)"), systemImage: "wand.and.stars").tag("auto")
@@ -1007,7 +988,7 @@ VStack(alignment: .leading, spacing: 1) {
 ForEach(Array(ble.txMonitorLines.enumerated()), id: \.offset) { _, line in
 Text(line)
 .font(.system(size: 9, design: .monospaced))
-.foregroundColor(line.contains(" RX") || line.hasPrefix("RX") ? .cyan : .yellow)
+.foregroundColor(line.hasPrefix("⏸") ? .orange : (line.contains(" RX") || line.hasPrefix("RX") ? .cyan : .yellow))
 .lineLimit(1)
 .minimumScaleFactor(0.7)
 }
@@ -1018,6 +999,8 @@ Text(line)
 .background(Color.black.opacity(0.6))
 .cornerRadius(6)
 .padding(.horizontal, 12)
+.contentShape(Rectangle())
+.onTapGesture { ble.setTxMonitorPaused(!ble.txMonitorPaused) }
 }
 private var keypadView: some View {
 HStack(alignment: .center, spacing: 10) {

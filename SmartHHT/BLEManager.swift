@@ -120,56 +120,6 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var nulSinceKey = 99
     private let tapMinNulGap = 2
     private let tapHoldRepeatDelay: TimeInterval = 0.5
-    // ETC: mỗi lần bấm gửi ngay 1 gói [KEY,KEY,KEY] (giống Android lặp 3 lần; tủ chỉ xử lý 3 byte cuối mỗi gói)
-    // Độ dài gói phím ETC (1 hoặc 3 byte), lưu máy, áp dụng ngay.
-    @Published private(set) var etcKeyBytes: Int = (UserDefaults.standard.object(forKey: "etcKeyBytes") as? Int) ?? 3
-    private var etcKeyBurstLength: Int = (UserDefaults.standard.object(forKey: "etcKeyBytes") as? Int) ?? 3
-    func setEtcKeyBytes(_ n: Int) {
-        let v = (n == 1) ? 1 : 3
-        UserDefaults.standard.set(v, forKey: "etcKeyBytes")
-        DispatchQueue.main.async { self.etcKeyBytes = v }
-        bleQueue.async { self.etcKeyBurstLength = v }
-    }
-    // Công tắc trong menu cài đặt (lưu máy). false (mặc định) = tủ HRGC: sau bắt tay KHÔNG gửi NUL nền.
-    // true = các tủ ETC khác (CTC/DINV...) nếu cần luồng NUL để tủ liên tục đẩy dữ liệu LCD.
-    @Published private(set) var etcIdleNulEnabled: Bool = (UserDefaults.standard.object(forKey: "etcIdleNul") as? Bool) ?? false
-    private var etcIdleNulFlag: Bool = (UserDefaults.standard.object(forKey: "etcIdleNul") as? Bool) ?? false
-    func setEtcIdleNul(_ on: Bool) {
-        UserDefaults.standard.set(on, forKey: "etcIdleNul")
-        DispatchQueue.main.async { self.etcIdleNulEnabled = on }
-        bleQueue.async {
-            self.etcIdleNulFlag = on
-            guard self.selectedBoard == .etc, self.handshakePhase == .established, self.enableHeartbeat else { return }
-            if on {
-                if self.heartbeatTimer == nil {
-                    self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
-                    self.startHeartbeat()
-                }
-            } else {
-                self.heartbeatTimer?.cancel()
-                self.heartbeatTimer = nil
-            }
-        }
-    }
-
-    // ETC: chọn mã bắt tay 22 byte để thử (áp dụng từ lần kết nối kế tiếp, lưu máy).
-    // 0 = WBVF [0] | 1 = WBVF2 [2] | 2 = GSP [1] | 3 = WBVF rồi WBVF2 [0,2] (như trước)
-    @Published private(set) var etcPcbChoice: Int = (UserDefaults.standard.object(forKey: "etcPcbChoice") as? Int) ?? 3
-    private var etcPcbChoiceFlag: Int = (UserDefaults.standard.object(forKey: "etcPcbChoice") as? Int) ?? 3
-    func setEtcPcbChoice(_ v: Int) {
-        UserDefaults.standard.set(v, forKey: "etcPcbChoice")
-        DispatchQueue.main.async { self.etcPcbChoice = v }
-        bleQueue.async { self.etcPcbChoiceFlag = v }
-    }
-    private var etcPcbIndices: [Int] {
-        switch etcPcbChoiceFlag {
-        case 0: return [0]
-        case 1: return [2]
-        case 2: return [1]
-        default: return [0, 2]
-        }
-    }
-
     // ===== Màn hình theo dõi byte gửi (TX) / nhận (RX byte < 0x20), bật trong menu cài đặt =====
     @Published private(set) var txMonitorEnabled = false
     @Published private(set) var txMonitorLines: [String] = []
@@ -177,6 +127,17 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var txMonitorBuffer: [String] = []
     private var rxMonitorBuffer: [String] = []
     private var rxMonitorTotal = 0
+    // Tạm dừng khung theo dõi (chạm vào khung để dừng/chạy tiếp) để chụp ảnh các gói RX thô.
+    @Published private(set) var txMonitorPaused = false
+    private var txMonitorPausedFlag = false
+    func setTxMonitorPaused(_ p: Bool) {
+        DispatchQueue.main.async { self.txMonitorPaused = p }
+        bleQueue.async {
+            self.txMonitorPausedFlag = p
+            self.txMonitorFlushScheduled = false
+            self.scheduleTxMonitorFlush()
+        }
+    }
     private let monitorMaxLines = 10
     private var handshakeNoEcho = false
     private var txMonitorNulCount = 0
@@ -192,6 +153,8 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         }
         bleQueue.async {
             self.txMonitorFlag = on
+            self.txMonitorPausedFlag = false
+            DispatchQueue.main.async { self.txMonitorPaused = false }
             self.txMonitorBuffer.removeAll()
             self.rxMonitorBuffer.removeAll()
             self.rxMonitorTotal = 0
@@ -201,7 +164,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         }
     }
     private func recordTX(_ packet: Data) {
-        guard txMonitorFlag else { return }
+        guard txMonitorFlag, !txMonitorPausedFlag else { return }
         if packet.allSatisfy({ $0 == 0 }) {
             txMonitorNulCount += packet.count
         } else {
@@ -213,14 +176,11 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     }
     // Ghi gói RX: trước khi bắt tay xong ghi tất cả; sau đó chỉ ghi gói có byte 0x01...0x1F (khỏi tràn do luồng LCD)
     private func recordRXPacket(_ data: Data, established: Bool) {
-        guard txMonitorFlag else { return }
+        guard txMonitorFlag, !txMonitorPausedFlag else { return }
         rxMonitorTotal += data.count
-        if established && !data.contains(where: { $0 != 0 && $0 < 0x20 }) {
-            scheduleTxMonitorFlush()
-            return
-        }
-        let head = data.prefix(14).map { String(format: "%02X", $0) }.joined(separator: " ")
-        let tail = data.count > 14 ? "…(" + String(data.count) + ")" : ""
+        // Ghi TẤT CẢ gói RX (gồm byte vị trí >= 0x80) để đối chiếu màn hình LCD; chạm khung để dừng.
+        let head = data.prefix(20).map { String(format: "%02X", $0) }.joined(separator: " ")
+        let tail = data.count > 20 ? "…(" + String(data.count) + ")" : ""
         rxMonitorBuffer.append(txMonitorFormatter.string(from: Date()) + " RX " + head + tail)
         if rxMonitorBuffer.count > monitorMaxLines { rxMonitorBuffer.removeFirst() }
         scheduleTxMonitorFlush()
@@ -236,7 +196,8 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             guard let self = self else { return }
             self.txMonitorFlushScheduled = false
             guard self.txMonitorFlag else { return }
-            var lines = self.txMonitorBuffer
+            var lines: [String] = self.txMonitorPausedFlag ? ["⏸ ĐÃ DỪNG - chạm vào khung để chạy tiếp"] : []
+            lines.append(contentsOf: self.txMonitorBuffer)
             lines.append("TX NUL x" + String(self.txMonitorNulCount))
             lines.append(contentsOf: self.rxMonitorBuffer)
             let low = self.txMonitorLowRx.keys.sorted().map { String(format: "%02X", $0) + "x" + String(self.txMonitorLowRx[$0] ?? 0) }.joined(separator: " ")
@@ -496,7 +457,7 @@ private func startHyundaiHandshake() {
         txMonitorBuffer.removeAll(); rxMonitorBuffer.removeAll()
         txMonitorNulCount = 0; rxMonitorTotal = 0; txMonitorLowRx.removeAll()
     }
-    let challenge = (selectedBoard == .etc) ? HyundaiHHTProtocol.makeSessionKeySafe() : HyundaiHHTProtocol.makeSession()
+    let challenge = HyundaiHHTProtocol.makeSession()
     enqueuePacket(challenge)
     handshakeTimeoutWork?.cancel()
     let timeoutWork = DispatchWorkItem { [weak self] in
@@ -546,7 +507,7 @@ private func sendSelectedPcbInfo() {
 }
 private func sendNextPcbAttempt() {
     guard handshakePhase == .waitingPcbInfo else { return }
-    let indices: [Int] = (selectedBoard == .etc) ? etcPcbIndices : selectedBoard.pcbCodeIndices
+    let indices = selectedBoard.pcbCodeIndices
     guard pcbTryStep < indices.count else {
         finishHandshakeAndStartLoop()
         return
@@ -573,13 +534,8 @@ private func finishHandshakeAndStartLoop() {
     tapQueue.removeAll()
     nulSinceKey = 99
     setLCD(l1: handshakeNoEcho ? "NO REPLY FROM BOARD " : "CONNECTED TO BOARD  ", l2: "WAITING LCD DATA... ", l3: "                    ", l4: "                    ")
-    if selectedBoard != .etc {
-        enqueueWrite(HyundaiHHTProtocol.keyNUL)
-        if enableHeartbeat {
-            startHeartbeat()
-        }
-    } else if etcIdleNulFlag && enableHeartbeat {
-        enqueueWrite(HyundaiHHTProtocol.keyNUL)
+    enqueueWrite(HyundaiHHTProtocol.keyNUL)
+    if enableHeartbeat {
         startHeartbeat()
     }
 }
@@ -1051,14 +1007,9 @@ func touchDownHHTKey(_ keyCode: UInt8) {
     bleQueue.async {
         guard self.writeCharacteristic != nil else { return }
         if self.isFingerDown && self.currentKey != keyCode { return }
-        // ETC: mỗi lần chạm chỉ gửi đúng 1 gói, bỏ qua mọi lần gọi lặp khi đang giữ phím
-        if self.selectedBoard == .etc && self.isFingerDown { return }
         self.isFingerDown = true
         self.currentKey = keyCode
         self.keyDownTimestamp = Date()
-        if self.selectedBoard == .etc && self.handshakePhase == .established {
-            self.sendEtcKeyBurst(keyCode)
-        }
     }
 }
 func touchUpHHTKey(_ keyCode: UInt8) {
@@ -1066,16 +1017,6 @@ func touchUpHHTKey(_ keyCode: UInt8) {
         guard self.isFingerDown else { return }
         if self.currentKey == keyCode {
             self.isFingerDown = false
-            if self.selectedBoard == .etc {
-                self.currentKey = HyundaiHHTProtocol.keyNUL
-                // Nhả phím: gửi đúng 1 byte NUL sau 60ms (tủ giữ phím tới khi có byte khác)
-                if self.handshakePhase == .established {
-                    self.bleQueue.asyncAfter(deadline: .now() + 0.06) { [weak self] in
-                        guard let self = self, !self.isFingerDown else { return }
-                        self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
-                    }
-                }
-            }
         }
     }
 }
@@ -1085,9 +1026,6 @@ func releaseAllKeys() {
         self.currentKey = HyundaiHHTProtocol.keyNUL
         self.tapQueue.removeAll()
         if self.handshakePhase == .established {
-            if self.selectedBoard == .etc {
-                self.txQueue.removeAll()
-            }
             if self.useTapKeys {
                 self.sendNulByte()
             } else {
@@ -1095,22 +1033,6 @@ func releaseAllKeys() {
             }
         }
     }
-}
-private func sendEtcKeyBurst(_ key: UInt8) {
-    // Tủ HRGC bỏ qua cả gói nhận nếu cách gói trước < 40ms, nên giữ khoảng cách >= 50ms.
-    let minGap: TimeInterval = 0.05
-    let sinceLast = Date().timeIntervalSince(lastTxTimestamp)
-    if sinceLast < minGap {
-        bleQueue.asyncAfter(deadline: .now() + (minGap - sinceLast)) { [weak self] in
-            self?.sendEtcKeyBurst(key)
-        }
-        return
-    }
-    let bytes = [UInt8](repeating: key, count: etcKeyBurstLength)
-    // Bỏ các gói NUL đang chờ để phím đi trước, rồi chèn gói phím lên đầu hàng đợi.
-    txQueue.removeAll { $0.allSatisfy { $0 == HyundaiHHTProtocol.keyNUL } }
-    txQueue.insert(Data(bytes), at: 0)
-    pumpWrites()
 }
 private func sendTapIfAllowed() {
 guard useTapKeys, handshakePhase == .established,
@@ -1166,21 +1088,6 @@ heartbeatTimer = timer
 }
 private func protocolTick() {
 guard handshakePhase == .established else { return }
-if selectedBoard == .etc && !rxPending.isEmpty {
-let pending = rxPending
-rxPending = Data()
-parseHyundaiStream(pending)
-}
-if selectedBoard == .etc {
-if isFingerDown && Date().timeIntervalSince(keyDownTimestamp) > 10.0 {
-isFingerDown = false
-currentKey = HyundaiHHTProtocol.keyNUL
-}
-if etcIdleNulFlag {
-enqueueWrite(HyundaiHHTProtocol.keyNUL)
-}
-return
-}
 if useTapKeys {
 tapProtocolTick()
 return
