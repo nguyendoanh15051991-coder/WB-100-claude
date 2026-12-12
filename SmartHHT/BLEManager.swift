@@ -262,9 +262,39 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         publishLCD([l1, l2, l3, l4])
     }
 
+    // Chống lắc cả dòng khi bo nhấp nháy ô ở cột 0 (ví dụ đang sửa số đầu của địa chỉ IP).
+    // formatLCDLine dịch cả dòng sang trái 1 ô khi cột 0 là khoảng trắng, nên mỗi nhịp nhấp nháy
+    // (số <-> khoảng trắng) làm dòng nhảy ngang. Nếu chỉ cột 0 đổi từ chữ/số sang khoảng trắng và
+    // cột 1..19 giữ nguyên thì coi là nhấp nháy: thay bằng khoảng trắng không ngắt dòng (U+00A0)
+    // để dòng không bị dịch. Chỉ dùng cho hiển thị; line1..line4 vẫn là dữ liệu gốc.
+    private var lcdLastRaw: [[Character]] = Array(repeating: [], count: 4)
+    private var lcdBlinkSticky: [Bool] = Array(repeating: false, count: 4)
+
+    private func stabilizeCol0Blink(_ lines: [String]) -> [String] {
+        var out = lines
+        for r in 0..<4 {
+            let new = Array(lines[r])
+            let old = lcdLastRaw[r]
+            if new.count >= 2 && old.count == new.count && new.dropFirst() == old.dropFirst() {
+                if new[0] == " " {
+                    let oldIsText = old[0].isLetter || old[0].isNumber
+                    if oldIsText || lcdBlinkSticky[r] {
+                        lcdBlinkSticky[r] = true
+                        out[r] = "\u{00A0}" + String(new.dropFirst())
+                    }
+                }
+            } else {
+                lcdBlinkSticky[r] = false
+            }
+        }
+        lcdLastRaw = lines.map { Array($0) }
+        return out
+    }
+
     private func publishLCD(_ lines: [String]) {
         guard lines.count == 4 else { return }
-        let rows = lines.map { LCDRow(text: $0) }
+        let shown = stabilizeCol0Blink(lines)
+        let rows = shown.map { LCDRow(text: $0) }
         updateUI {
             self.line1 = lines[0]
             self.line2 = lines[1]
@@ -937,11 +967,11 @@ ul = "1"; dz = "1"; dl = "1"
 case 6:
 ul = "1"; dz = "1"; dl = "0"
 case 5:
-ul = "0"; dz = "1"; dl = "1"
+ul = "1"; dz = "0"; dl = "1"
 case 4:
 ul = "1"; dz = "0"; dl = "0"
 case 3:
-ul = "0"; dz = "0"; dl = "1"
+ul = "0"; dz = "1"; dl = "1"
 default:
 break
 }

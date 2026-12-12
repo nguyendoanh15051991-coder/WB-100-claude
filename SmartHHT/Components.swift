@@ -193,9 +193,9 @@ struct FlagBarsIcon: View {
         switch symbol {
         case Character("\u{E007}"): return (true, true, true)
         case Character("\u{E006}"): return (true, true, false)
-        case Character("\u{E005}"): return (false, true, true)
+        case Character("\u{E005}"): return (true, false, true)   // byte 5: trên + dưới
         case Character("\u{E004}"): return (true, false, false)
-        case Character("\u{E003}"): return (false, false, true)
+        case Character("\u{E003}"): return (false, true, true)   // byte 3: giữa + dưới
         default:             return (false, false, false)
         }
     }
