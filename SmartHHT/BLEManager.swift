@@ -113,6 +113,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var rssiTimer: DispatchSourceTimer?
     private var currentKey: UInt8 = HyundaiHHTProtocol.keyNUL
     private var isFingerDown: Bool = false
+    private var keyPending = false   // phím vừa bấm, chưa gửi lần nào
     private var keyDownTimestamp: Date = .distantPast
 
     private var useTapKeys = false
@@ -1007,9 +1008,12 @@ func touchDownHHTKey(_ keyCode: UInt8) {
     bleQueue.async {
         guard self.writeCharacteristic != nil else { return }
         if self.isFingerDown && self.currentKey != keyCode { return }
+        if !self.isFingerDown {
+            self.keyPending = true
+            self.keyDownTimestamp = Date()
+        }
         self.isFingerDown = true
         self.currentKey = keyCode
-        self.keyDownTimestamp = Date()
     }
 }
 func touchUpHHTKey(_ keyCode: UInt8) {
@@ -1023,6 +1027,7 @@ func touchUpHHTKey(_ keyCode: UInt8) {
 func releaseAllKeys() {
     bleQueue.async {
         self.isFingerDown = false
+        self.keyPending = false
         self.currentKey = HyundaiHHTProtocol.keyNUL
         self.tapQueue.removeAll()
         if self.handshakePhase == .established {
@@ -1087,22 +1092,24 @@ timer.resume()
 heartbeatTimer = timer
 }
 private func protocolTick() {
-guard handshakePhase == .established else { return }
-if useTapKeys {
-tapProtocolTick()
-return
-}
-if currentKey != HyundaiHHTProtocol.keyNUL {
-if isFingerDown && Date().timeIntervalSince(keyDownTimestamp) > 10.0 {
-isFingerDown = false
-}
-enqueueWrite(currentKey)
-if !isFingerDown {
-currentKey = HyundaiHHTProtocol.keyNUL
-}
-} else {
-enqueueWrite(HyundaiHHTProtocol.keyNUL)
-}
+    guard handshakePhase == .established else { return }
+    if useTapKeys {
+        tapProtocolTick()
+        return
+    }
+    if isFingerDown && Date().timeIntervalSince(keyDownTimestamp) > 10.0 {
+        isFingerDown = false
+    }
+    let holding = isFingerDown && Date().timeIntervalSince(keyDownTimestamp) > tapHoldRepeatDelay
+    if currentKey != HyundaiHHTProtocol.keyNUL && (keyPending || holding) {
+        keyPending = false
+        enqueueWrite(currentKey)
+    } else {
+        enqueueWrite(HyundaiHHTProtocol.keyNUL)
+    }
+    if !isFingerDown && !keyPending {
+        currentKey = HyundaiHHTProtocol.keyNUL
+    }
 }
 private func enqueueWrite(_ byte: UInt8) {
 enqueuePacket(Data([byte]))
@@ -1173,6 +1180,7 @@ rssiTimer = nil
 handshakeTimeoutWork?.cancel()
 handshakeTimeoutWork = nil
 isFingerDown = false
+keyPending = false
 currentKey = HyundaiHHTProtocol.keyNUL
 tapQueue.removeAll()
 nulSinceKey = 99

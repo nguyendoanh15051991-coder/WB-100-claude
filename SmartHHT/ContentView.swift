@@ -739,49 +739,25 @@ Text(formatDuration(recorder.seconds))
 .cornerRadius(8)
 }
 }
+// Menu bánh răng tách thành view riêng: chỉ vẽ lại khi chính các tùy chọn đổi,
+// không bị đóng mỗi lần mô phỏng cửa / tín hiệu BLE cập nhật.
 private var settingsMenu: some View {
-Menu {
-Button(action: toggleScan) {
-Label(ble.isConnected ? tr("Ngắt kết nối", "Disconnect") : tr("Quét BLE", "Scan BLE"),
-systemImage: ble.isConnected ? "wifi.slash" : "antenna.radiowaves.left.and.right")
-}
-Button(action: captureScreen) {
-Label(tr("Chụp ảnh màn hình", "Screenshot"), systemImage: "camera.fill")
-}
-Button(action: toggleRecording) {
-Label(recorder.isRecording ? tr("Dừng quay video", "Stop recording") : tr("Quay video màn hình", "Record screen"),
-systemImage: recorder.isRecording ? "stop.circle.fill" : "record.circle")
-}
-Button(action: toggleKeypadLock) {
-Label(isKeypadUnlocked ? tr("Khóa phím", "Lock keypad") : tr("Mở khóa phím", "Unlock keypad"),
-systemImage: isKeypadUnlocked ? "lock.fill" : "lock.open.fill")
-}
-Toggle(isOn: Binding(get: { ble.txMonitorEnabled }, set: { ble.setTxMonitor($0) })) {
-Label(tr("Theo dõi byte gửi/nhận", "Byte monitor (TX/RX)"), systemImage: "list.bullet.rectangle")
-}
-Divider()
-Picker(selection: $doorSimMode) {
-Label(tr("Tự động (khi chạy auto)", "Automatic (auto run)"), systemImage: "wand.and.stars").tag("auto")
-Label(tr("Luôn hiện", "Always show"), systemImage: "eye.fill").tag("always")
-Label(tr("Ẩn", "Hide"), systemImage: "eye.slash.fill").tag("off")
-} label: {
-Label(tr("Mô phỏng cửa", "Door simulator"), systemImage: "rectangle.split.2x1")
-}
-.pickerStyle(.menu)
-Picker(selection: $languageRaw) {
-Text("Tiếng Việt").tag("vi")
-Text("English").tag("en")
-} label: {
-Label(tr("Ngôn ngữ", "Language"), systemImage: "globe")
-}
-} label: {
-Image(systemName: "gearshape.fill")
-.font(.system(size: 16, weight: .semibold))
-.foregroundColor(.white)
-.frame(width: 38, height: 32)
-.background(Color.white.opacity(0.14))
-.cornerRadius(8)
-}
+    SettingsMenuView(
+        isConnected: ble.isConnected,
+        isRecording: recorder.isRecording,
+        isKeypadUnlocked: isKeypadUnlocked,
+        txMonitorEnabled: ble.txMonitorEnabled,
+        doorSimMode: doorSimMode,
+        languageRaw: languageRaw,
+        onScan: toggleScan,
+        onCapture: captureScreen,
+        onRecord: toggleRecording,
+        onKeypadLock: toggleKeypadLock,
+        onTxMonitor: { ble.setTxMonitor($0) },
+        onDoorSimMode: { doorSimMode = $0 },
+        onLanguage: { languageRaw = $0 }
+    )
+    .equatable()
 }
 private var elevatorInfoCard: some View {
 VStack(spacing: 0) {
@@ -1130,4 +1106,76 @@ private func applyBoardSelection(_ board: SelectedBoardType) {
     ctcOperation = nil
     selectedSignal = nil
 }
+}
+
+struct SettingsMenuView: View, Equatable {
+    let isConnected: Bool
+    let isRecording: Bool
+    let isKeypadUnlocked: Bool
+    let txMonitorEnabled: Bool
+    let doorSimMode: String
+    let languageRaw: String
+    let onScan: () -> Void
+    let onCapture: () -> Void
+    let onRecord: () -> Void
+    let onKeypadLock: () -> Void
+    let onTxMonitor: (Bool) -> Void
+    let onDoorSimMode: (String) -> Void
+    let onLanguage: (String) -> Void
+
+    static func == (a: SettingsMenuView, b: SettingsMenuView) -> Bool {
+        a.isConnected == b.isConnected &&
+        a.isRecording == b.isRecording &&
+        a.isKeypadUnlocked == b.isKeypadUnlocked &&
+        a.txMonitorEnabled == b.txMonitorEnabled &&
+        a.doorSimMode == b.doorSimMode &&
+        a.languageRaw == b.languageRaw
+    }
+
+    private func tr(_ vi: String, _ en: String) -> String { languageRaw == "en" ? en : vi }
+
+    var body: some View {
+        Menu {
+            Button(action: onScan) {
+                Label(isConnected ? tr("Ngắt kết nối", "Disconnect") : tr("Quét BLE", "Scan BLE"),
+                      systemImage: isConnected ? "wifi.slash" : "antenna.radiowaves.left.and.right")
+            }
+            Button(action: onCapture) {
+                Label(tr("Chụp ảnh màn hình", "Screenshot"), systemImage: "camera.fill")
+            }
+            Button(action: onRecord) {
+                Label(isRecording ? tr("Dừng quay video", "Stop recording") : tr("Quay video màn hình", "Record screen"),
+                      systemImage: isRecording ? "stop.circle.fill" : "record.circle")
+            }
+            Button(action: onKeypadLock) {
+                Label(isKeypadUnlocked ? tr("Khóa phím", "Lock keypad") : tr("Mở khóa phím", "Unlock keypad"),
+                      systemImage: isKeypadUnlocked ? "lock.fill" : "lock.open.fill")
+            }
+            Toggle(isOn: Binding(get: { txMonitorEnabled }, set: { onTxMonitor($0) })) {
+                Label(tr("Theo dõi byte gửi/nhận", "Byte monitor (TX/RX)"), systemImage: "list.bullet.rectangle")
+            }
+            Divider()
+            Picker(selection: Binding(get: { doorSimMode }, set: { onDoorSimMode($0) })) {
+                Label(tr("Tự động (khi chạy auto)", "Automatic (auto run)"), systemImage: "wand.and.stars").tag("auto")
+                Label(tr("Luôn hiện", "Always show"), systemImage: "eye.fill").tag("always")
+                Label(tr("Ẩn", "Hide"), systemImage: "eye.slash.fill").tag("off")
+            } label: {
+                Label(tr("Mô phỏng cửa", "Door simulator"), systemImage: "rectangle.split.2x1")
+            }
+            .pickerStyle(.menu)
+            Picker(selection: Binding(get: { languageRaw }, set: { onLanguage($0) })) {
+                Text("Tiếng Việt").tag("vi")
+                Text("English").tag("en")
+            } label: {
+                Label(tr("Ngôn ngữ", "Language"), systemImage: "globe")
+            }
+        } label: {
+            Image(systemName: "gearshape.fill")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(width: 38, height: 32)
+                .background(Color.white.opacity(0.14))
+                .cornerRadius(8)
+        }
+    }
 }
