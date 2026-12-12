@@ -68,7 +68,21 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var hideLiftSimWork: DispatchWorkItem?
     private var lastDirectionSeen: Date = .distantPast
     private var floorLabelMap = FloorLabelMap()
-    private let enableHeartbeat = true
+    // Heartbeat bật/tắt trong menu bánh răng; mở lại app thì mặc định bật
+    @Published private(set) var heartbeatEnabled = true
+    private var enableHeartbeat = true   // đọc/ghi trên bleQueue
+    func setHeartbeat(_ on: Bool) {
+        DispatchQueue.main.async { self.heartbeatEnabled = on }
+        bleQueue.async {
+            self.enableHeartbeat = on
+            if !on {
+                self.heartbeatTimer?.cancel()
+                self.heartbeatTimer = nil
+            } else if self.handshakePhase == .established {
+                self.startHeartbeat()
+            }
+        }
+    }
     private var lastTxTimestamp: Date = .distantPast
 
     private enum HandshakePhase {
@@ -113,7 +127,9 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var rssiTimer: DispatchSourceTimer?
     private var currentKey: UInt8 = HyundaiHHTProtocol.keyNUL
     private var isFingerDown: Bool = false
-    private var keyPending = false   // phím vừa bấm, chưa gửi lần nào
+    private var keyRepeatTimer: DispatchSourceTimer?   // lặp phím khi giữ, riêng với heartbeat
+    private var isRepeating = false
+    private var lastKeyTx: Date = .distantPast
     private var keyDownTimestamp: Date = .distantPast
 
     private var useTapKeys = false
@@ -1007,29 +1023,57 @@ func touchDownHHTKey(_ keyCode: UInt8) {
     hapticGenerator.impactOccurred()
     hapticGenerator.prepare()
     bleQueue.async {
-        guard self.writeCharacteristic != nil else { return }
-        if self.isFingerDown && self.currentKey != keyCode { return }
-        if !self.isFingerDown {
-            self.keyPending = true
-            self.keyDownTimestamp = Date()
-        }
+        guard self.writeCharacteristic != nil, self.handshakePhase == .established else { return }
+        if self.isFingerDown { return }   // đang giữ phím, bỏ qua lần báo trùng
         self.isFingerDown = true
         self.currentKey = keyCode
+        self.sendKeyNow(keyCode)          // gửi ngay, không chờ heartbeat
+        self.startKeyRepeat(keyCode)
     }
 }
 func touchUpHHTKey(_ keyCode: UInt8) {
     bleQueue.async {
-        guard self.isFingerDown else { return }
-        if self.currentKey == keyCode {
-            self.isFingerDown = false
+        guard self.isFingerDown, self.currentKey == keyCode else { return }
+        self.stopKey()
+        // Báo nhả phím (00) sau 100 ms, kể cả khi tắt heartbeat
+        self.bleQueue.asyncAfter(deadline: .now() + 0.1) {
+            guard !self.isFingerDown, self.handshakePhase == .established else { return }
+            self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
         }
     }
 }
+private func sendKeyNow(_ key: UInt8) {
+    lastKeyTx = Date()
+    enqueueWrite(key)
+}
+private func startKeyRepeat(_ key: UInt8) {
+    keyRepeatTimer?.cancel()
+    let start = Date()
+    let timer = DispatchSource.makeTimerSource(queue: bleQueue)
+    timer.schedule(deadline: .now() + tapHoldRepeatDelay, repeating: 0.1)
+    timer.setEventHandler { [weak self] in
+        guard let self = self, self.isFingerDown, self.handshakePhase == .established else { return }
+        if Date().timeIntervalSince(start) > 10.0 {   // chốt an toàn khi mất tín hiệu nhả
+            self.stopKey()
+            self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
+            return
+        }
+        self.isRepeating = true
+        self.sendKeyNow(key)
+    }
+    timer.resume()
+    keyRepeatTimer = timer
+}
+private func stopKey() {
+    keyRepeatTimer?.cancel()
+    keyRepeatTimer = nil
+    isRepeating = false
+    isFingerDown = false
+    currentKey = HyundaiHHTProtocol.keyNUL
+}
 func releaseAllKeys() {
     bleQueue.async {
-        self.isFingerDown = false
-        self.keyPending = false
-        self.currentKey = HyundaiHHTProtocol.keyNUL
+        self.stopKey()
         self.tapQueue.removeAll()
         if self.handshakePhase == .established {
             if self.useTapKeys {
@@ -1098,19 +1142,9 @@ private func protocolTick() {
         tapProtocolTick()
         return
     }
-    if isFingerDown && Date().timeIntervalSince(keyDownTimestamp) > 10.0 {
-        isFingerDown = false
-    }
-    let holding = isFingerDown && Date().timeIntervalSince(keyDownTimestamp) > tapHoldRepeatDelay
-    if currentKey != HyundaiHHTProtocol.keyNUL && (keyPending || holding) {
-        keyPending = false
-        enqueueWrite(currentKey)
-    } else {
-        enqueueWrite(HyundaiHHTProtocol.keyNUL)
-    }
-    if !isFingerDown && !keyPending {
-        currentKey = HyundaiHHTProtocol.keyNUL
-    }
+    // Heartbeat chỉ gửi 00; không chen vào lúc đang lặp phím hoặc vừa gửi phím
+    guard !isRepeating, Date().timeIntervalSince(lastKeyTx) >= 0.1 else { return }
+    enqueueWrite(HyundaiHHTProtocol.keyNUL)
 }
 private func enqueueWrite(_ byte: UInt8) {
 enqueuePacket(Data([byte]))
@@ -1180,9 +1214,7 @@ rssiTimer?.cancel()
 rssiTimer = nil
 handshakeTimeoutWork?.cancel()
 handshakeTimeoutWork = nil
-isFingerDown = false
-keyPending = false
-currentKey = HyundaiHHTProtocol.keyNUL
+stopKey()
 tapQueue.removeAll()
 nulSinceKey = 99
 useTapKeys = false

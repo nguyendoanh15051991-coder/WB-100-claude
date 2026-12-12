@@ -771,6 +771,7 @@ private var settingsMenu: some View {
         isRecording: recorder.isRecording,
         isKeypadUnlocked: isKeypadUnlocked,
         txMonitorEnabled: ble.txMonitorEnabled,
+        heartbeatEnabled: ble.heartbeatEnabled,
         doorSimMode: doorSimMode,
         languageRaw: languageRaw,
         onScan: toggleScan,
@@ -778,6 +779,7 @@ private var settingsMenu: some View {
         onRecord: toggleRecording,
         onKeypadLock: toggleKeypadLock,
         onTxMonitor: { ble.setTxMonitor($0) },
+        onHeartbeat: { ble.setHeartbeat($0) },
         onDoorSimMode: { doorSimMode = $0 },
         onLanguage: { languageRaw = $0 }
     )
@@ -1137,6 +1139,7 @@ struct SettingsMenuView: View, Equatable {
     let isRecording: Bool
     let isKeypadUnlocked: Bool
     let txMonitorEnabled: Bool
+    let heartbeatEnabled: Bool
     let doorSimMode: String
     let languageRaw: String
     let onScan: () -> Void
@@ -1144,6 +1147,7 @@ struct SettingsMenuView: View, Equatable {
     let onRecord: () -> Void
     let onKeypadLock: () -> Void
     let onTxMonitor: (Bool) -> Void
+    let onHeartbeat: (Bool) -> Void
     let onDoorSimMode: (String) -> Void
     let onLanguage: (String) -> Void
 
@@ -1152,6 +1156,7 @@ struct SettingsMenuView: View, Equatable {
         a.isRecording == b.isRecording &&
         a.isKeypadUnlocked == b.isKeypadUnlocked &&
         a.txMonitorEnabled == b.txMonitorEnabled &&
+        a.heartbeatEnabled == b.heartbeatEnabled &&
         a.doorSimMode == b.doorSimMode &&
         a.languageRaw == b.languageRaw
     }
@@ -1177,6 +1182,9 @@ struct SettingsMenuView: View, Equatable {
             }
             Toggle(isOn: Binding(get: { txMonitorEnabled }, set: { onTxMonitor($0) })) {
                 Label(tr("Theo dõi byte gửi/nhận", "Byte monitor (TX/RX)"), systemImage: "list.bullet.rectangle")
+            }
+            Toggle(isOn: Binding(get: { heartbeatEnabled }, set: { onHeartbeat($0) })) {
+                Label(tr("Gửi heartbeat", "Send heartbeat"), systemImage: "waveform.path.ecg")
             }
             Divider()
             Picker(selection: Binding(get: { doorSimMode }, set: { onDoorSimMode($0) })) {
