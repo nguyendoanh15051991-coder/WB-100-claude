@@ -710,6 +710,20 @@ Text(ble.statusText)
 .minimumScaleFactor(0.75)
 if ble.isConnected && ble.currentRSSI != 0 {
 SignalBarsView(rssi: ble.currentRSSI)
+Text("\(ble.currentRSSI) dBm")
+.font(.system(size: 11, weight: .bold, design: .monospaced))
+.foregroundColor(rssiColor(ble.currentRSSI))
+.fixedSize()
+if ble.currentRSSI <= -85 {
+Text(tr("SÓNG YẾU", "WEAK"))
+.font(.system(size: 10, weight: .heavy))
+.foregroundColor(.white)
+.padding(.horizontal, 5)
+.padding(.vertical, 2)
+.background(Color.red)
+.cornerRadius(4)
+.fixedSize()
+}
 }
 }
 Spacer()
@@ -723,6 +737,12 @@ settingsMenu
 }
 .padding(.horizontal, 14)
 .padding(.top, 4)
+}
+// Màu theo cường độ sóng: xanh = tốt, cam = yếu dần, đỏ = sắp mất kết nối
+private func rssiColor(_ rssi: Int) -> Color {
+if rssi > -70 { return .green }
+if rssi > -85 { return .orange }
+return .red
 }
 private var recordingPill: some View {
 Button(action: toggleRecording) {

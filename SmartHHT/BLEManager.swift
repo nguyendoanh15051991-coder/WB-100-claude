@@ -1166,7 +1166,7 @@ rssiTimer?.cancel()
 let timer = DispatchSource.makeTimerSource(queue: bleQueue)
 timer.schedule(deadline: .now() + 1.5, repeating: 1.5)
 timer.setEventHandler { [weak self] in
-guard let self = self, self.selectedBoard != .etc else { return }
+guard let self = self else { return }
 self.connectedPeripheral?.readRSSI()
 }
 timer.resume()
