@@ -119,6 +119,10 @@ struct ContentView: View {
         } message: {
             Text(recorderErrorText)
         }
+        // Bật tab CTC = tự dò lỗi CTC trong TROUBLE
+        .onChange(of: showCTC) { isOn in
+            ble.ctcFaultMode = isOn
+        }
         .onChange(of: ble.isConnected) { connected in
             if !connected {
                 isKeypadUnlocked = false

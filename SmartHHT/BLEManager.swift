@@ -618,9 +618,9 @@ func scanErrorsFromLCD(l2: String? = nil, l3: String? = nil, l4: String? = nil) 
 let row2 = l2 ?? line2
 let row3 = l3 ?? line3
 let row4 = l4 ?? line4
-if GroupParamDatabase.isSubItemRow(row3) { return }
+// Dò lỗi CTC trước bộ lọc mục tủ nhóm, để dòng 3 dạng đánh số không bị bỏ qua
 if ctcFaultMode {
-if let ctc = CTCErrorDatabase.match(lines: [row3, row4], cabinet: cabinetType) {
+if let ctc = CTCErrorDatabase.match(lines: [row3], cabinet: cabinetType) {
 updateUI {
 guard self.ctcFaultMode, self.manualErrorSearch.isEmpty else { return }
 if self.detectedCTCErrorID != ctc.id { self.detectedCTCErrorID = ctc.id }
@@ -628,6 +628,7 @@ if self.detectedCTCErrorID != ctc.id { self.detectedCTCErrorID = ctc.id }
 }
 return
 }
+if GroupParamDatabase.isSubItemRow(row3) { return }
 if inverterErrorMode {
 if let inv = InverterErrorDatabase.match(line3: row3, cabinet: cabinetType) {
 updateUI {
