@@ -272,10 +272,10 @@ struct LCDLineText: View, Equatable {
                 return (leftArrow, finalChars)
             }
         }
-        // Cột đầu là mũi tên hoặc khoảng trắng thì đưa ra cột lề.
+        // Cột đầu là mũi tên (kể cả con trỏ menu ">" của tủ nhóm) hoặc khoảng trắng thì đưa ra cột lề.
         // Cột đầu là chữ thì giữ đủ 20 ký tự, đẩy vào trong cột lề.
         if let first = arr.first,
-           first == Character(" ") || first == Character("→") || dirSymbols.contains(first) {
+           first == Character(" ") || first == Character("→") || first == Character(">") || dirSymbols.contains(first) {
             leftArrow = String(first)
             arr.removeFirst()
             arr.append(Character(" "))

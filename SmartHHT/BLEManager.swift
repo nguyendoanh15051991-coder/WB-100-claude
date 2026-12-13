@@ -608,6 +608,10 @@ let posValue = byte & 0x7F
 if let tableIndex = HyundaiHHTProtocol.positionTable.firstIndex(of: posValue) {
 caretY = tableIndex / HyundaiHHTProtocol.lcdCols
 caretX = tableIndex % HyundaiHHTProtocol.lcdCols
+} else {
+// Byte vị trí sai (nhiễu): bỏ các ký tự theo sau cho tới byte vị trí hợp lệ kế tiếp,
+// thay vì ghi tiếp vào vị trí cũ làm lệch dòng
+caretY = HyundaiHHTProtocol.lcdRows
 }
 } else {
 if caretY < HyundaiHHTProtocol.lcdRows && caretX < HyundaiHHTProtocol.lcdCols {
@@ -954,8 +958,13 @@ detectedError = match
 }
 private func syncDoorZoneFromLCD(row0Bytes: [UInt8], line1: String) {
 let prefixBytes = row0Bytes.prefix(3)
-let flagByte = prefixBytes.first(where: { $0 >= 3 && $0 <= 7 })
-let isStatusHeader = line1.contains(":") || line1.contains("_Drive") || flagByte != nil
+var flagByte = prefixBytes.first(where: { $0 >= 3 && $0 <= 7 })
+let hasStatusText = line1.contains(":") || line1.contains("_Drive")
+// Byte 45 = chỉ thanh giữa (chỉ DZ), byte 95 = chỉ thanh dưới (chỉ DL) — bo gửi mã chữ '-' và '_' cho 2 trạng thái này
+if flagByte == nil && hasStatusText {
+    flagByte = prefixBytes.first(where: { $0 == 45 || $0 == 95 })
+}
+let isStatusHeader = hasStatusText || flagByte != nil
 guard isStatusHeader else { return }
 var ul = "0"
 var dz = "0"
@@ -972,6 +981,10 @@ case 4:
 ul = "1"; dz = "0"; dl = "0"
 case 3:
 ul = "0"; dz = "1"; dl = "1"
+case 45:
+ul = "0"; dz = "1"; dl = "0"
+case 95:
+ul = "0"; dz = "0"; dl = "1"
 default:
 break
 }
