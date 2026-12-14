@@ -498,11 +498,14 @@ self.readCharacteristic = char
 peripheral.setNotifyValue(true, for: char)
 }
 }
-if self.writeCharacteristic != nil && self.readCharacteristic != nil && self.handshakePhase == .idle {
-    self.bleQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-        self?.startHyundaiHandshake()
-    }
 }
+func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+    guard characteristic.uuid == self.readCharacteristic?.uuid else { return }
+    if (characteristic.isNotifying || error != nil),
+       self.writeCharacteristic != nil,
+       self.handshakePhase == .idle {
+        self.startHyundaiHandshake()
+    }
 }
 // MARK: - Quy trình bắt tay chuẩn Android (Gộp tự động WBVF -> WBVF2)
 private func startHyundaiHandshake() {
@@ -1099,10 +1102,14 @@ func touchDownHHTKey(_ keyCode: UInt8) {
     hapticGenerator.prepare()
     bleQueue.async {
         guard self.writeCharacteristic != nil, self.handshakePhase == .established else { return }
-        if self.isFingerDown { return }   // đang giữ phím, bỏ qua lần báo trùng
+        if self.isFingerDown {
+            if self.currentKey == keyCode { return }
+            self.stopKey()
+        }
+        self.txQueue.removeAll()
         self.isFingerDown = true
         self.currentKey = keyCode
-        self.sendKeyNow(keyCode)          // gửi ngay, không chờ heartbeat
+        self.sendKeyNow(keyCode)
         self.startKeyRepeat(keyCode)
     }
 }
@@ -1110,9 +1117,8 @@ func touchUpHHTKey(_ keyCode: UInt8) {
     bleQueue.async {
         guard self.isFingerDown, self.currentKey == keyCode else { return }
         self.stopKey()
-        // Báo nhả phím (00) sau 100 ms, kể cả khi tắt heartbeat
-        self.bleQueue.asyncAfter(deadline: .now() + 0.1) {
-            guard !self.isFingerDown, self.handshakePhase == .established else { return }
+        if self.handshakePhase == .established {
+            self.txQueue.removeAll()
             self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
         }
     }
@@ -1128,8 +1134,9 @@ private func startKeyRepeat(_ key: UInt8) {
     timer.schedule(deadline: .now() + tapHoldRepeatDelay, repeating: 0.1)
     timer.setEventHandler { [weak self] in
         guard let self = self, self.isFingerDown, self.handshakePhase == .established else { return }
-        if Date().timeIntervalSince(start) > 10.0 {   // chốt an toàn khi mất tín hiệu nhả
+        if Date().timeIntervalSince(start) > 3.0 {
             self.stopKey()
+            self.txQueue.removeAll()
             self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
             return
         }
@@ -1150,12 +1157,9 @@ func releaseAllKeys() {
     bleQueue.async {
         self.stopKey()
         self.tapQueue.removeAll()
+        self.txQueue.removeAll()
         if self.handshakePhase == .established {
-            if self.useTapKeys {
-                self.sendNulByte()
-            } else {
-                self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
-            }
+            self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
         }
     }
 }
@@ -1225,28 +1229,19 @@ private func enqueueWrite(_ byte: UInt8) {
 enqueuePacket(Data([byte]))
 }
 private func enqueuePacket(_ packet: Data) {
-if handshakePhase == .established && useTapKeys {
-if txQueue.count >= 8 {
-let nul = Data([HyundaiHHTProtocol.keyNUL])
-var removed = false
-if txQueue.count >= 2 {
-for i in 0..<(txQueue.count - 1) where txQueue[i] == nul && txQueue[i + 1] == nul {
-txQueue.remove(at: i)
-removed = true
-break
-}
-}
-if !removed { txQueue.removeFirst() }
-}
-} else if handshakePhase == .established && txQueue.count >= 3 {
-if let i = txQueue.firstIndex(of: Data([HyundaiHHTProtocol.keyNUL])) {
-txQueue.remove(at: i)
-} else {
-txQueue.removeFirst()
-}
-}
-txQueue.append(packet)
-pumpWrites()
+    if handshakePhase == .established {
+        let isNul = (packet == Data([HyundaiHHTProtocol.keyNUL]))
+        if !isNul {
+            txQueue.removeAll { $0 == Data([HyundaiHHTProtocol.keyNUL]) }
+        } else {
+            if !txQueue.isEmpty { return }
+        }
+        if txQueue.count >= 3 {
+            txQueue.removeFirst()
+        }
+    }
+    txQueue.append(packet)
+    pumpWrites()
 }
 private func pumpWrites() {
 if writeInFlight && Date().timeIntervalSince(writeInFlightSince) > 1.0 {

@@ -390,20 +390,17 @@ let lowByte = UInt8(v3 & 0xFF)
 return (highByte, lowByte)
 }
 static func makeSession() -> Data {
-// Chọn thử thách mà cả 8 byte đều >= 0x20. Nếu tủ đang ở chế độ chạy (chưa nhận bắt tay),
-// byte < 0x20 sẽ bị hiểu là phím ESC/UP/DN/ENT và làm nhảy menu.
-var packet = Data()
-for _ in 0..<200 {
-    let r0 = UInt8.random(in: 0x20...0xFF)
-    let r1 = UInt8.random(in: 0x20...0xFF)
-    let r2 = UInt8.random(in: 0x20...0xFF)
-    let r3 = UInt8.random(in: 0x20...0xFF)
-    let s1 = makeSeed(r0, r1)
-    let s2 = makeSeed(r2, r3)
-    packet = Data([r0, r1, s1.0, s1.1, r2, r3, s2.0, s2.1])
-    if packet.allSatisfy({ $0 >= 0x20 }) { break }
-}
-return packet
+    while true {
+        let r0 = UInt8.random(in: 0x20...0xFF)
+        let r1 = UInt8.random(in: 0x20...0xFF)
+        let r2 = UInt8.random(in: 0x20...0xFF)
+        let r3 = UInt8.random(in: 0x20...0xFF)
+        let s1 = makeSeed(r0, r1)
+        let s2 = makeSeed(r2, r3)
+        if s1.0 >= 0x20 && s1.1 >= 0x20 && s2.0 >= 0x20 && s2.1 >= 0x20 {
+            return Data([r0, r1, s1.0, s1.1, r2, r3, s2.0, s2.1])
+        }
+    }
 }
 static func verifySession(_ data: Data) -> Bool {
 let bytes = Array(data)

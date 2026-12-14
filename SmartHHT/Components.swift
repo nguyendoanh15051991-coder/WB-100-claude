@@ -342,7 +342,8 @@ struct HHTButton: View {
     let isEnabled: Bool
     let onPressDown: () -> Void
     let onPressUp: () -> Void
-    @State private var isPressed = false
+    @GestureState private var isPressed = false
+
     var body: some View {
         VStack(spacing: 3) {
             Image(systemName: icon)
@@ -367,19 +368,19 @@ struct HHTButton: View {
         .allowsHitTesting(isEnabled)
         .gesture(
             DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    guard isEnabled else { return }
-                    if !isPressed {
-                        isPressed = true
-                        onPressDown()
+                .updating($isPressed) { _, state, _ in
+                    if isEnabled {
+                        state = true
                     }
                 }
-                .onEnded { _ in
-                    if isPressed {
-                        isPressed = false
-                        onPressUp()
-                    }
-                }
-)
+        )
+        .onChange(of: isPressed) { pressed in
+            if pressed {
+                onPressDown()
+            } else {
+                onPressUp()
+            }
+        }
+    }
 }
-}
+

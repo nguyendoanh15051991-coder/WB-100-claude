@@ -5,6 +5,7 @@ import AVFoundation
 import ReplayKit
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var ble = HyundaiBLEManager()
     @StateObject private var recorder = ScreenRecorder()
     @AppStorage("appLanguage") private var languageRaw: String = "vi"
@@ -133,6 +134,11 @@ struct ContentView: View {
                 selectedSignal = nil
                 showErrorGuide = false
                 ble.resetAllSpecs()
+            }
+        }
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase != .active {
+                ble.releaseAllKeys()
             }
         }
     }
