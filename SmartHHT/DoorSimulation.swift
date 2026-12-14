@@ -51,7 +51,7 @@ enum LiftStatusReader {
             let modeWords = ["AUTO", "MOVE", "ATT", "DRIVE", "DRV", "LANDING", "MROOM", "INSP", "TEST"]
             let row = upper[0].trimmingCharacters(in: .whitespaces)
             if modeWords.contains(where: { compact[0].contains($0) }),
-               let r = row.range(of: #"[A-Z_)]\s+([0-9]{1,3})$"#, options: .regularExpression) {
+               let r = row.range(of: #"\s([0-9]{1,3})[^A-Z0-9]*$"#, options: .regularExpression) {
                 let digits = row[r].filter { $0.isNumber }
                 floorIndex = Int(digits)
             }
@@ -387,7 +387,7 @@ struct LiftSimulationView: View {
 }
 
 // Nội thất cabin vẽ phối cảnh 1 điểm tụ (vẽ 1 lần, không vẽ lại khi cửa chạy):
-// trần tối có tấm đèn + 4 downlight, đèn hắt LED quanh trần, vách inox bạc chia ô có chỉ inox sáng (cùng tông cửa tầng),
+// trần tối có tấm đèn, đèn hắt LED quanh trần, vách inox bạc chia ô có chỉ inox sáng (cùng tông cửa tầng),
 // tường hậu có gương khói ở giữa, tay vịn inox tường hậu, (không có bảng gọi tầng, không tay vịn 2 vách bên),
 // sàn đá xám trắng có viền và hoa văn thoi, phản chiếu ánh đèn; viền tối quanh mép tạo chiều sâu.
 private struct CabinInterior: View, Equatable {
@@ -437,16 +437,6 @@ private struct CabinInterior: View, Equatable {
             let panel = quad(pt(0.14, 0, 0.12), pt(0.86, 0, 0.12), pt(0.86, 0, 0.88), pt(0.14, 0, 0.88))
             ctx.fill(panel, with: .color(warm.opacity(0.10)))
             ctx.stroke(panel, with: .color(gold.opacity(0.55)), lineWidth: max(0.5, 0.8 * k))
-            // Downlight
-            for (x, z) in [(0.3, 0.3), (0.7, 0.3), (0.3, 0.72), (0.7, 0.72)] as [(CGFloat, CGFloat)] {
-                let c = pt(x, 0, z)
-                let r = 8 * k * sizeAt(z)
-                ctx.fill(Path(ellipseIn: CGRect(x: c.x - r * 2.2, y: c.y - r * 0.9, width: r * 4.4, height: r * 1.8)),
-                         with: .radialGradient(Gradient(colors: [warm.opacity(0.55), warm.opacity(0)]),
-                                               center: c, startRadius: 0, endRadius: r * 2.2))
-                ctx.fill(Path(ellipseIn: CGRect(x: c.x - r * 0.7, y: c.y - r * 0.28, width: r * 1.4, height: r * 0.56)),
-                         with: .color(.white))
-            }
 
             // ---- Vách trái / phải ----
             for side in [CGFloat(0), CGFloat(1)] {

@@ -95,6 +95,10 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var handshakeBuffer = Data()
     private var handshakeTimeoutWork: DispatchWorkItem?
     private var pcbTryStep = 0
+    // Thử lại bắt tay khi tủ không echo thử thách (lần nối lại đôi khi tủ chưa sẵn sàng)
+    private var handshakeAttempt = 0
+    private var handshakeGen = 0
+    private let handshakeMaxAttempts = 3
 
     private var rxPending = Data()
     private var txQueue: [Data] = []
@@ -200,6 +204,12 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         let tail = data.count > 20 ? "…(" + String(data.count) + ")" : ""
         rxMonitorBuffer.append(txMonitorFormatter.string(from: Date()) + " RX " + head + tail)
         if rxMonitorBuffer.count > monitorMaxLines { rxMonitorBuffer.removeFirst() }
+        scheduleTxMonitorFlush()
+    }
+    private func recordNote(_ text: String) {
+        guard txMonitorFlag, !txMonitorPausedFlag else { return }
+        txMonitorBuffer.append(txMonitorFormatter.string(from: Date()) + " " + text)
+        if txMonitorBuffer.count > monitorMaxLines { txMonitorBuffer.removeFirst() }
         scheduleTxMonitorFlush()
     }
     private func recordRXLow(_ byte: UInt8) {
@@ -496,21 +506,43 @@ if self.writeCharacteristic != nil && self.readCharacteristic != nil && self.han
 }
 // MARK: - Quy trình bắt tay chuẩn Android (Gộp tự động WBVF -> WBVF2)
 private func startHyundaiHandshake() {
-    guard isStreaming, writeCharacteristic != nil else { return }
-    handshakePhase = .waitingSessionVerify
-    handshakeBuffer = Data()
+    // Chỉ chạy khi đang rảnh: tránh bắt tay hai lần nếu thiết bị báo nhiều dịch vụ BLE
+    guard isStreaming, writeCharacteristic != nil, handshakePhase == .idle else { return }
+    handshakeGen += 1
+    handshakeAttempt = 1
     handshakeNoEcho = false
     if txMonitorFlag {
         txMonitorBuffer.removeAll(); rxMonitorBuffer.removeAll()
         txMonitorNulCount = 0; rxMonitorTotal = 0; txMonitorLowRx.removeAll()
     }
-    let challenge = HyundaiHHTProtocol.makeSession()
-    enqueuePacket(challenge)
+    sendHandshakeChallenge()
+}
+private func sendHandshakeChallenge() {
+    let gen = handshakeGen
+    handshakePhase = .waitingSessionVerify
+    handshakeBuffer = Data()
+    recordNote("HANDSHAKE lần " + String(handshakeAttempt))
+    enqueuePacket(HyundaiHHTProtocol.makeSession())
     handshakeTimeoutWork?.cancel()
     let timeoutWork = DispatchWorkItem { [weak self] in
-        guard let self = self, self.handshakePhase == .waitingSessionVerify else { return }
-        self.handshakeNoEcho = true
-        self.finishHandshakeAndStartLoop()
+        guard let self = self, self.handshakeGen == gen,
+              self.handshakePhase == .waitingSessionVerify else { return }
+        // ETC (HRGC...) vốn không echo nên chỉ thử 1 lần như cũ
+        let maxTries = (self.selectedBoard == .etc) ? 1 : self.handshakeMaxAttempts
+        if self.handshakeAttempt < maxTries {
+            self.handshakeAttempt += 1
+            let label = "HANDSHAKE RETRY " + String(self.handshakeAttempt) + "/" + String(maxTries)
+            self.setLCD(l1: label, l2: "                    ", l3: "                    ", l4: "                    ")
+            // Im lặng 0,6 s rồi gửi thử thách mới (không chen NUL)
+            self.bleQueue.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self = self, self.handshakeGen == gen, self.isStreaming,
+                      self.handshakePhase == .waitingSessionVerify else { return }
+                self.sendHandshakeChallenge()
+            }
+        } else {
+            self.handshakeNoEcho = true
+            self.finishHandshakeAndStartLoop()
+        }
     }
     handshakeTimeoutWork = timeoutWork
     bleQueue.asyncAfter(deadline: .now() + 0.45, execute: timeoutWork)
@@ -1251,6 +1283,7 @@ timer.resume()
 rssiTimer = timer
 }
 private func stopTimers() {
+handshakeGen += 1
 heartbeatTimer?.cancel()
 heartbeatTimer = nil
 rssiTimer?.cancel()
