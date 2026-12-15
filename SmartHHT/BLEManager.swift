@@ -824,7 +824,6 @@ updateUI {
     self.detectedError = candidates[0]
 }
 }
-}
     private func autoClearFixedError(line1: String, rows: [String]) {
         let isStatusScreen = line1.range(of: #"[0-9]{2}:[0-9]{2}:[0-9]{2}"#, options: .regularExpression) != nil
         let errorPattern = #"(^|[^A-Z])ER_|\[\s*[0-9]{1,3}\s*\]"#
