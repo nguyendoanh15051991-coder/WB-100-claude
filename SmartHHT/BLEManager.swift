@@ -68,17 +68,26 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var hideLiftSimWork: DispatchWorkItem?
     private var lastDirectionSeen: Date = .distantPast
     private var floorLabelMap = FloorLabelMap()
-    // Heartbeat bật/tắt trong menu bánh răng; mở lại app thì mặc định bật
-    @Published private(set) var heartbeatEnabled = true
-    private var enableHeartbeat = true   // đọc/ghi trên bleQueue
-    func setHeartbeat(_ on: Bool) {
-        DispatchQueue.main.async { self.heartbeatEnabled = on }
+    // Heartbeat chọn trong menu bánh răng; mở lại app thì mặc định "auto".
+    // "auto" = ETC gửi 00 mỗi 0,5 s, bo khác mỗi 0,1 s | "slow" = 0,5 s | "fast" = 0,1 s | "off" = tắt
+    @Published private(set) var heartbeatMode: String = "auto"
+    private var heartbeatModeFlag = "auto"   // đọc/ghi trên bleQueue
+    // Chu kỳ heartbeat theo chế độ; nil = tắt. Tủ HRGC bỏ phím đầu nếu im quá ~1 s nên "chậm" phải dưới 0,8 s.
+    private func heartbeatInterval() -> TimeInterval? {
+        switch heartbeatModeFlag {
+        case "off":  return nil
+        case "slow": return 0.5
+        case "fast": return 0.1
+        default:     return (selectedBoard == .etc) ? 0.5 : 0.1
+        }
+    }
+    func setHeartbeatMode(_ mode: String) {
+        DispatchQueue.main.async { self.heartbeatMode = mode }
         bleQueue.async {
-            self.enableHeartbeat = on
-            if !on {
-                self.heartbeatTimer?.cancel()
-                self.heartbeatTimer = nil
-            } else if self.handshakePhase == .established {
+            self.heartbeatModeFlag = mode
+            self.heartbeatTimer?.cancel()
+            self.heartbeatTimer = nil
+            if self.handshakePhase == .established, self.heartbeatInterval() != nil {
                 self.startHeartbeat()
             }
         }
@@ -141,6 +150,13 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var nulSinceKey = 99
     private let tapMinNulGap = 2
     private let tapHoldRepeatDelay: TimeInterval = 0.5
+    // Mồi đánh thức: im lặng quá wakeIdleThreshold thì gửi 00, chờ wakeGap rồi mới gửi phím.
+    // wakeGap phải > 40 ms (tủ bỏ gói đến sát gói trước dưới 40 ms) và BLE có thể gộp 2 lần ghi sát nhau.
+    private let wakeIdleThreshold: TimeInterval = 0.5
+    private let wakeGap: TimeInterval = 0.08
+    private var wakePending = false
+    private var releaseAfterWake = false
+    private var wakeToken = 0
     // ===== Màn hình theo dõi byte gửi (TX) / nhận (RX byte < 0x20), bật trong menu cài đặt =====
     @Published private(set) var txMonitorEnabled = false
     @Published private(set) var txMonitorLines: [String] = []
@@ -617,7 +633,7 @@ private func finishHandshakeAndStartLoop() {
     nulSinceKey = 99
     setLCD(l1: handshakeNoEcho ? "NO REPLY FROM BOARD " : "CONNECTED TO BOARD  ", l2: "WAITING LCD DATA... ", l3: "                    ", l4: "                    ")
     enqueueWrite(HyundaiHHTProtocol.keyNUL)
-    if enableHeartbeat {
+    if heartbeatInterval() != nil {
         startHeartbeat()
     }
 }
@@ -1109,13 +1125,43 @@ func touchDownHHTKey(_ keyCode: UInt8) {
         self.txQueue.removeAll()
         self.isFingerDown = true
         self.currentKey = keyCode
-        self.sendKeyNow(keyCode)
-        self.startKeyRepeat(keyCode)
+        // Tủ (HRGC) bỏ qua phím đầu tiên nếu đường truyền im lặng quá ~1 s.
+        // Im lặng quá wakeIdleThreshold thì gửi 1 byte 00 "mồi" trước, chờ wakeGap rồi mới gửi phím thật.
+        // Bấm liên tục (đường truyền còn thức) thì gửi phím ngay, không trễ.
+        if Date().timeIntervalSince(self.lastTxTimestamp) > self.wakeIdleThreshold {
+            self.wakeToken += 1
+            let token = self.wakeToken
+            self.wakePending = true
+            self.releaseAfterWake = false
+            self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
+            self.bleQueue.asyncAfter(deadline: .now() + self.wakeGap) { [weak self] in
+                guard let self = self, self.wakePending, self.wakeToken == token,
+                      self.handshakePhase == .established else { return }
+                self.wakePending = false
+                self.sendKeyNow(keyCode)
+                if self.releaseAfterWake {
+                    // Nhả tay trong lúc đang mồi: vẫn gửi đủ 1 lần bấm rồi nhả
+                    self.releaseAfterWake = false
+                    self.stopKey()
+                    self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
+                } else if self.isFingerDown, self.currentKey == keyCode {
+                    self.startKeyRepeat(keyCode)
+                }
+            }
+        } else {
+            self.sendKeyNow(keyCode)
+            self.startKeyRepeat(keyCode)
+        }
     }
 }
 func touchUpHHTKey(_ keyCode: UInt8) {
     bleQueue.async {
         guard self.isFingerDown, self.currentKey == keyCode else { return }
+        if self.wakePending {
+            // Đang chờ gửi phím sau mồi: báo nhả để phím gửi xong rồi nhả ngay
+            self.releaseAfterWake = true
+            return
+        }
         self.stopKey()
         if self.handshakePhase == .established {
             self.txQueue.removeAll()
@@ -1147,6 +1193,8 @@ private func startKeyRepeat(_ key: UInt8) {
     keyRepeatTimer = timer
 }
 private func stopKey() {
+    wakePending = false
+    releaseAfterWake = false
     keyRepeatTimer?.cancel()
     keyRepeatTimer = nil
     isRepeating = false
@@ -1207,8 +1255,10 @@ sendNulByte()
 }
 private func startHeartbeat() {
 heartbeatTimer?.cancel()
+heartbeatTimer = nil
+guard let interval = heartbeatInterval() else { return }
 let timer = DispatchSource.makeTimerSource(queue: bleQueue)
-timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
+timer.schedule(deadline: .now() + interval, repeating: interval)
 timer.setEventHandler { [weak self] in
 self?.protocolTick()
 }
