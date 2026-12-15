@@ -280,7 +280,7 @@ struct LCDLineText: View, Equatable {
             arr.removeFirst()
             arr.append(Character(" "))
         }
-        let bodyStr = cleanBracketSpacing(String(arr))
+        let bodyStr = String(arr)
         let finalPadded = bodyStr.padding(toLength: HyundaiHHTProtocol.lcdCols, withPad: " ", startingAt: 0)
         return (leftArrow, Array(finalPadded.prefix(HyundaiHHTProtocol.lcdCols)))
     }
@@ -374,13 +374,15 @@ struct HHTButton: View {
                     }
                 }
         )
-        .onChange(of: isPressed) { pressed in
+            .onChange(of: isPressed) { pressed in
             if pressed {
                 onPressDown()
             } else {
                 onPressUp()
             }
         }
+        .onDisappear {
+            onPressUp()
+        }
     }
 }
-

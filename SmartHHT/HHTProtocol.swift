@@ -8,7 +8,7 @@ import ReplayKit
 enum SelectedBoardType: String, CaseIterable, Identifiable {
     case wbvf = "WBVF"
     case gsp  = "GSP"
-    case etc  = "ETC (CTC / DINV / HRGC / IGC5)"
+    case etc  = "ETC (CTC / DINV / GROUP / CTWS1,2)"
     
     var id: String { rawValue }
     
@@ -17,7 +17,7 @@ enum SelectedBoardType: String, CaseIterable, Identifiable {
         switch self {
         case .wbvf: return [0, 2] // Thử WBVF (0) trước, sau 500ms chưa có phản hồi thì gửi tiếp WBVF2 (2)
         case .gsp:  return [1]    // Gửi thẳng GSP / GT (1)
-        case .etc:  return [0, 2] // Dùng bộ mã WBVF để bắt tay mở cổng giao tiếp
+        case .etc:  return [] // Dùng bộ mã WBVF để bắt tay mở cổng giao tiếp
         }
     }
 }
@@ -423,8 +423,9 @@ static let pcbHandshakeCodes: [String] = [
 "WBHHTWBSMARTHHT00112"    // WBVF2
 ]
 static func pcbHandshakePacket(index: Int) -> Data {
+guard pcbHandshakeCodes.indices.contains(index) else { return Data() }
 var packet = Data(pcbHandshakeCodes[index].utf8)
 packet.append(contentsOf: [0x01, 0x00])
 return packet
-}
+  }
 }

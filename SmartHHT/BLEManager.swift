@@ -27,7 +27,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             if historyLine3Only && inverterErrorMode { inverterErrorMode = false }
             if historyLine3Only && ctcFaultMode { ctcFaultMode = false }
             detectedError = nil
-            scanErrorsFromLCD()
+            requestErrorScanFromModeChange()
         }
     }
     @Published var detectedCTCErrorID: String? = nil
@@ -68,32 +68,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var hideLiftSimWork: DispatchWorkItem?
     private var lastDirectionSeen: Date = .distantPast
     private var floorLabelMap = FloorLabelMap()
-    // Heartbeat chọn trong menu bánh răng; mở lại app thì mặc định "auto".
-    // "auto" = ETC gửi 00 mỗi 0,5 s, bo khác mỗi 0,1 s | "slow" = 0,5 s | "fast" = 0,1 s | "off" = tắt
-    @Published private(set) var heartbeatMode: String = "auto"
-    private var heartbeatModeFlag = "auto"   // đọc/ghi trên bleQueue
-    // Chu kỳ heartbeat theo chế độ; nil = tắt. Tủ HRGC bỏ phím đầu nếu im quá ~1 s nên "chậm" phải dưới 0,8 s.
-    private func heartbeatInterval() -> TimeInterval? {
-        switch heartbeatModeFlag {
-        case "off":  return nil
-        case "slow": return 0.5
-        case "fast": return 0.1
-        default:     return (selectedBoard == .etc) ? 0.5 : 0.1
-        }
-    }
-    func setHeartbeatMode(_ mode: String) {
-        DispatchQueue.main.async { self.heartbeatMode = mode }
-        bleQueue.async {
-            self.heartbeatModeFlag = mode
-            self.heartbeatTimer?.cancel()
-            self.heartbeatTimer = nil
-            if self.handshakePhase == .established, self.heartbeatInterval() != nil {
-                self.startHeartbeat()
-            }
-        }
-    }
     private var lastTxTimestamp: Date = .distantPast
-
     private enum HandshakePhase {
         case idle
         case waitingSessionVerify
@@ -104,12 +79,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var handshakeBuffer = Data()
     private var handshakeTimeoutWork: DispatchWorkItem?
     private var pcbTryStep = 0
-    // Thử lại bắt tay khi tủ không echo thử thách (lần nối lại đôi khi tủ chưa sẵn sàng)
-    private var handshakeAttempt = 0
-    private var handshakeGen = 0
-    private let handshakeMaxAttempts = 3
-
-    private var rxPending = Data()
+    private var handshakeGen = 0 
     private var txQueue: [Data] = []
     private var writeInFlight = false
     private var writeInFlightSince: Date = .distantPast
@@ -144,19 +114,12 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var isRepeating = false
     private var lastKeyTx: Date = .distantPast
     private var keyDownTimestamp: Date = .distantPast
-
-    private var useTapKeys = false
+    private var activeBoard: SelectedBoardType = .wbvf
+    private var useTapKeys: Bool { activeBoard == .etc }
     private var tapQueue: [UInt8] = []
     private var nulSinceKey = 99
     private let tapMinNulGap = 2
     private let tapHoldRepeatDelay: TimeInterval = 0.5
-    // Mồi đánh thức: im lặng quá wakeIdleThreshold thì gửi 00, chờ wakeGap rồi mới gửi phím.
-    // wakeGap phải > 40 ms (tủ bỏ gói đến sát gói trước dưới 40 ms) và BLE có thể gộp 2 lần ghi sát nhau.
-    private let wakeIdleThreshold: TimeInterval = 0.5
-    private let wakeGap: TimeInterval = 0.08
-    private var wakePending = false
-    private var releaseAfterWake = false
-    private var wakeToken = 0
     // ===== Màn hình theo dõi byte gửi (TX) / nhận (RX byte < 0x20), bật trong menu cài đặt =====
     @Published private(set) var txMonitorEnabled = false
     @Published private(set) var txMonitorLines: [String] = []
@@ -257,7 +220,8 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         lcd.rows = [line1, line2, line3, line4].map { LCDRow(text: $0) }
     }
 
-    func resetAllSpecs() {
+ func resetAllSpecs() {
+        clearGroupParam()
         updateUI {
             self.projectNo = "--"
             self.maxFloor = "--"
@@ -270,7 +234,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             self.detectedInverterError = nil
             self.ctcFaultMode = false
             self.detectedCTCErrorID = nil
-            self.clearGroupParam()
+            self.detectedGroupParam = nil
             self.clearLiftSim()
             self.floorLabelMap.reset()
         }
@@ -410,14 +374,11 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             self.readCharacteristic = nil
             self.txQueue.removeAll()
             self.writeInFlight = false
-            self.rxPending = Data()
-            self.isStreaming = false
-            
-            self.selectedBoard = board
-            self.useTapKeys = false
+            self.isStreaming = false            
+            self.activeBoard = board            
             self.connectedPeripheral = peripheral
             peripheral.delegate = self
-            
+
             self.updateUI {
                 self.isScanning = false
                 self.selectedBoard = board
@@ -442,8 +403,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         self.isStreaming = true
         self.handshakePhase = .idle
-        self.handshakeBuffer = Data()
-        self.useTapKeys = false
+        self.handshakeBuffer = Data()       
         self.clearScreenBuffer()
         self.resetAllSpecs()
         self.setLCD(l1: "CONNECTED TO BOARD  ", l2: "AUTHENTICATING...   ", l3: "                    ", l4: "                    ")
@@ -524,119 +484,125 @@ func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor charac
     }
 }
 // MARK: - Quy trình bắt tay chuẩn Android (Gộp tự động WBVF -> WBVF2)
-private func startHyundaiHandshake() {
-    // Chỉ chạy khi đang rảnh: tránh bắt tay hai lần nếu thiết bị báo nhiều dịch vụ BLE
-    guard isStreaming, writeCharacteristic != nil, handshakePhase == .idle else { return }
-    handshakeGen += 1
-    handshakeAttempt = 1
-    handshakeNoEcho = false
-    if txMonitorFlag {
-        txMonitorBuffer.removeAll(); rxMonitorBuffer.removeAll()
-        txMonitorNulCount = 0; rxMonitorTotal = 0; txMonitorLowRx.removeAll()
+    private func startHyundaiHandshake() {
+        guard isStreaming, writeCharacteristic != nil, handshakePhase == .idle else { return }
+        handshakeGen += 1
+        handshakeNoEcho = false
+        if txMonitorFlag {
+            txMonitorBuffer.removeAll(); rxMonitorBuffer.removeAll()
+            txMonitorNulCount = 0; rxMonitorTotal = 0; txMonitorLowRx.removeAll()
+        }
+        sendHandshakeChallenge()
     }
-    sendHandshakeChallenge()
-}
-private func sendHandshakeChallenge() {
-    let gen = handshakeGen
-    handshakePhase = .waitingSessionVerify
-    handshakeBuffer = Data()
-    recordNote("HANDSHAKE lần " + String(handshakeAttempt))
-    enqueuePacket(HyundaiHHTProtocol.makeSession())
-    handshakeTimeoutWork?.cancel()
-    let timeoutWork = DispatchWorkItem { [weak self] in
-        guard let self = self, self.handshakeGen == gen,
-              self.handshakePhase == .waitingSessionVerify else { return }
-        // ETC (HRGC...) vốn không echo nên chỉ thử 1 lần như cũ
-        let maxTries = (self.selectedBoard == .etc) ? 1 : self.handshakeMaxAttempts
-        if self.handshakeAttempt < maxTries {
-            self.handshakeAttempt += 1
-            let label = "HANDSHAKE RETRY " + String(self.handshakeAttempt) + "/" + String(maxTries)
-            self.setLCD(l1: label, l2: "                    ", l3: "                    ", l4: "                    ")
-            // Im lặng 0,6 s rồi gửi thử thách mới (không chen NUL)
-            self.bleQueue.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                guard let self = self, self.handshakeGen == gen, self.isStreaming,
-                      self.handshakePhase == .waitingSessionVerify else { return }
-                self.sendHandshakeChallenge()
-            }
-        } else {
+
+    private func sendHandshakeChallenge() {
+        let gen = handshakeGen
+        handshakePhase = .waitingSessionVerify
+        handshakeBuffer = Data()
+        recordNote(useTapKeys ? "HANDSHAKE ETC (1 lần)" : "HANDSHAKE chuẩn (1 lần)")
+        
+        // Gửi 8-byte thử thách đúng 1 lần theo luồng chuẩn Android
+        enqueuePacket(HyundaiHHTProtocol.makeSession())
+        
+        handshakeTimeoutWork?.cancel()
+        let timeoutWork = DispatchWorkItem { [weak self] in
+            guard let self = self, self.handshakeGen == gen,
+                  self.handshakePhase == .waitingSessionVerify else { return }
             self.handshakeNoEcho = true
             self.finishHandshakeAndStartLoop()
         }
+        handshakeTimeoutWork = timeoutWork
+        let waitTimeout: TimeInterval = useTapKeys ? 0.45 : 0.85
+        bleQueue.asyncAfter(deadline: .now() + waitTimeout, execute: timeoutWork)
     }
-    handshakeTimeoutWork = timeoutWork
-    bleQueue.asyncAfter(deadline: .now() + 0.45, execute: timeoutWork)
-}
-private func handleHandshakeRX(_ data: Data) {
-    handshakeBuffer.append(data)
-    if handshakePhase == .waitingSessionVerify {
-        if HyundaiHHTProtocol.verifySession(handshakeBuffer) {
-            handshakeTimeoutWork?.cancel()
-            handshakeBuffer = Data()
-            enqueuePacket(Data([0x4F, 0x4B]))
-            handshakePhase = .waitingPcbInfo
-            bleQueue.asyncAfter(deadline: .now() + 0.11) { [weak self] in
-                guard let self = self, self.handshakePhase == .waitingPcbInfo else { return }
-                self.sendSelectedPcbInfo()
+
+    private func handleHandshakeRX(_ data: Data) {
+        handshakeBuffer.append(data)
+        if handshakePhase == .waitingSessionVerify {
+            if HyundaiHHTProtocol.verifySession(handshakeBuffer) {
+                handshakeTimeoutWork?.cancel()
+                handshakeBuffer = Data()
+                enqueuePacket(Data([0x4F, 0x4B]))             
+                // Chế độ ETC bỏ qua gói 22-byte, vào thẳng vòng lặp chính
+                if activeBoard.pcbCodeIndices.isEmpty {
+                    finishHandshakeAndStartLoop()
+                    return
+                }
+                
+                let gen = self.handshakeGen
+                handshakePhase = .waitingPcbInfo
+                bleQueue.asyncAfter(deadline: .now() + 0.11) { [weak self] in
+                    guard let self = self,
+                          self.handshakeGen == gen,
+                          self.handshakePhase == .waitingPcbInfo else { return }
+                    self.sendSelectedPcbInfo()
+                }
             }
-        }
-    } else if handshakePhase == .waitingPcbInfo {
-        if let wbMainRange = handshakeBuffer.range(of: Data("WBMAIN".utf8)) {
-            let startIdx = wbMainRange.lowerBound
-            if handshakeBuffer.count >= startIdx + 28 {
-                let infoPacket = handshakeBuffer.subdata(in: startIdx..<(startIdx + 28))
-                let projBytes = infoPacket.subdata(in: 6..<16).filter { $0 >= 0x21 && $0 <= 0x7E }
-                if let projStr = String(data: Data(projBytes), encoding: .ascii),
-                   !projStr.isEmpty {
-                    updateUI {
-                        if self.projectNo == "--" {
-                            self.projectNo = projStr
+        } else if handshakePhase == .waitingPcbInfo {
+            if let wbMainRange = handshakeBuffer.range(of: Data("WBMAIN".utf8)) {
+                let startIdx = wbMainRange.lowerBound
+                if handshakeBuffer.count >= startIdx + 28 {
+                    let infoPacket = handshakeBuffer.subdata(in: startIdx..<(startIdx + 28))
+                    let projBytes = infoPacket.subdata(in: 6..<16).filter { $0 >= 0x21 && $0 <= 0x7E }
+                    if let projStr = String(data: Data(projBytes), encoding: .ascii),
+                       !projStr.isEmpty {
+                        updateUI {
+                            if self.projectNo == "--" {
+                                self.projectNo = projStr
+                            }
                         }
                     }
+                    let remainingStart = startIdx + 28
+                    let leftoverData = handshakeBuffer.count > remainingStart
+                        ? handshakeBuffer.subdata(in: remainingStart..<handshakeBuffer.count)
+                        : Data()
+                    handshakeTimeoutWork?.cancel()
+                    finishHandshakeAndStartLoop()
+                    if !leftoverData.isEmpty {
+                        parseHyundaiStream(leftoverData)
+                    }
                 }
-                handshakeTimeoutWork?.cancel()
-                finishHandshakeAndStartLoop()
             }
         }
     }
-}
-private func sendSelectedPcbInfo() {
-    pcbTryStep = 0
-    sendNextPcbAttempt()
-}
-private func sendNextPcbAttempt() {
-    guard handshakePhase == .waitingPcbInfo else { return }
-    let indices = selectedBoard.pcbCodeIndices
-    guard pcbTryStep < indices.count else {
-        finishHandshakeAndStartLoop()
-        return
+    private func sendSelectedPcbInfo() {
+        pcbTryStep = 0
+        sendNextPcbAttempt()
     }
-    handshakeBuffer = Data()
-    let codeIndex = indices[pcbTryStep]
-    enqueuePacket(HyundaiHHTProtocol.pcbHandshakePacket(index: codeIndex))
-    handshakeTimeoutWork?.cancel()
-    let work = DispatchWorkItem { [weak self] in
-        guard let self = self, self.handshakePhase == .waitingPcbInfo else { return }
-        self.pcbTryStep += 1
-        self.sendNextPcbAttempt()
+    private func sendNextPcbAttempt() {
+        guard handshakePhase == .waitingPcbInfo else { return }
+        let indices = activeBoard.pcbCodeIndices
+        guard pcbTryStep < indices.count else {
+            finishHandshakeAndStartLoop()
+            return
+        }
+        let gen = self.handshakeGen
+        handshakeBuffer = Data()
+        let codeIndex = indices[pcbTryStep]
+        enqueuePacket(HyundaiHHTProtocol.pcbHandshakePacket(index: codeIndex))
+        handshakeTimeoutWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self,
+                  self.handshakeGen == gen,
+                  self.handshakePhase == .waitingPcbInfo else { return }
+            self.pcbTryStep += 1
+            self.sendNextPcbAttempt()
+        }
+        handshakeTimeoutWork = work
+        let waitTime: TimeInterval = (pcbTryStep + 1 < indices.count) ? 0.85 : 1.0
+        bleQueue.asyncAfter(deadline: .now() + waitTime, execute: work)
     }
-    handshakeTimeoutWork = work
-    let waitTime: TimeInterval = (pcbTryStep + 1 < indices.count) ? 0.85 : 1.0
-    bleQueue.asyncAfter(deadline: .now() + waitTime, execute: work)
-}
-private func finishHandshakeAndStartLoop() {
-    handshakeTimeoutWork?.cancel()
-    handshakeTimeoutWork = nil
-    handshakeBuffer = Data()
-    handshakePhase = .established
-    useTapKeys = false
-    tapQueue.removeAll()
-    nulSinceKey = 99
-    setLCD(l1: handshakeNoEcho ? "NO REPLY FROM BOARD " : "CONNECTED TO BOARD  ", l2: "WAITING LCD DATA... ", l3: "                    ", l4: "                    ")
-    enqueueWrite(HyundaiHHTProtocol.keyNUL)
-    if heartbeatInterval() != nil {
+    private func finishHandshakeAndStartLoop() {
+        handshakeTimeoutWork?.cancel()
+        handshakeTimeoutWork = nil
+        handshakeBuffer = Data()
+        handshakePhase = .established
+        tapQueue.removeAll()
+        nulSinceKey = 99
+        setLCD(l1: handshakeNoEcho ? "NO REPLY FROM BOARD " : "CONNECTED TO BOARD  ", l2: "WAITING LCD DATA... ", l3: "                    ", l4: "                    ")
+        enqueueWrite(HyundaiHHTProtocol.keyNUL)
         startHeartbeat()
     }
-}
 func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
     guard let data = characteristic.value, !data.isEmpty else { return }
     self.recordRXPacket(data, established: self.handshakePhase == .established)
@@ -680,7 +646,7 @@ caretX += 1
 }
 }
 if isUpdated {
-if selectedBoard == .etc {
+if activeBoard == .etc {
 flushLCD()
 } else {
 scheduleLCDFlush()
@@ -693,29 +659,37 @@ flushScheduled = true
 bleQueue.asyncAfter(deadline: .now() + lcdFlushInterval) { [weak self] in
 guard let self = self else { return }
 self.flushScheduled = false
-guard self.isStreaming else { return }
+guard self.isStreaming, self.handshakePhase == .established else { return }
 self.flushLCD()
 }
 }
+private var errorScanGen = 0
+
+private func requestErrorScanFromModeChange() {
+    bleQueue.async {
+        self.errorScanGen += 1
+        self.scanErrorsFromLCD()
+    }
+}
 private func flushLCD() {
-let l1 = String(screenBuffer.item(at: 0) ?? [])
-let l2 = String(screenBuffer.item(at: 1) ?? [])
-let l3 = String(screenBuffer.item(at: 2) ?? [])
-let l4 = String(screenBuffer.item(at: 3) ?? [])
-if selectedBoard != .etc {
-syncDoorZoneFromLCD(row0Bytes: rawByteRow0, line1: l1)
-extractElevatorSpecs(line3: l3, line4: l4)
-updateUI { self.updateLiftSim(lines: [l1, l2, l3, l4]) }
-}
-scanErrorsFromLCD(l2: l2, l3: l3, l4: l4)
-autoClearFixedError(line1: l1, rows: [l2, l3, l4])
-// Chỉ quét thông số tủ nhóm S001-S999 khi đang kết nối chế độ ETC
-if selectedBoard == .etc {
-updateUI { self.scanGroupParam(l2: l2, l3: l3, l4: l4) }
-}
-publishLCD([l1, l2, l3, l4])
+    let l1 = String(screenBuffer.item(at: 0) ?? [])
+    let l2 = String(screenBuffer.item(at: 1) ?? [])
+    let l3 = String(screenBuffer.item(at: 2) ?? [])
+    let l4 = String(screenBuffer.item(at: 3) ?? [])
+    if activeBoard != .etc {
+        syncDoorZoneFromLCD(row0Bytes: rawByteRow0, line1: l1)
+        extractElevatorSpecs(line3: l3, line4: l4)
+        updateLiftSim(lines: [l1, l2, l3, l4])
+    }
+    scanErrorsFromLCD(l2: l2, l3: l3, l4: l4)
+    autoClearFixedError(line1: l1, rows: [l2, l3, l4])
+    if activeBoard == .etc {
+        updateUI { self.scanGroupParam(l2: l2, l3: l3, l4: l4) }
+    }
+    publishLCD([l1, l2, l3, l4])
 }
 func scanErrorsFromLCD(l2: String? = nil, l3: String? = nil, l4: String? = nil) {
+let scanToken = self.errorScanGen
 let row2 = l2 ?? line2
 let row3 = l3 ?? line3
 let row4 = l4 ?? line4
@@ -832,7 +806,9 @@ add(match)
 guard !found.isEmpty else {
 if useHistoryBranch && historyScreenComplete {
 updateUI {
-guard self.historyLine3Only, self.manualErrorSearch.isEmpty else { return }
+guard self.errorScanGen == scanToken,
+      self.historyLine3Only,
+      self.manualErrorSearch.isEmpty else { return }
 if self.detectedError != nil { self.detectedError = nil }
 }
 }
@@ -840,124 +816,149 @@ return
 }
 let candidates = found
 let isHistoryMode = useHistoryBranch
+let expectedQuery = self.manualErrorSearch
 updateUI {
-if !isHistoryMode, let current = self.detectedError, candidates.contains(where: { $0.id == current.id }) { return }
-self.detectedError = candidates[0]
+    guard self.errorScanGen == scanToken,
+          self.manualErrorSearch == expectedQuery else { return }
+    if !isHistoryMode, let current = self.detectedError, candidates.contains(where: { $0.id == current.id }) { return }
+    self.detectedError = candidates[0]
 }
 }
-private func autoClearFixedError(line1: String, rows: [String]) {
-let isStatusScreen = line1.range(of: #"[0-9]{2}:[0-9]{2}:[0-9]{2}"#, options: .regularExpression) != nil
-let errorPattern = #"(^|[^A-Z])ER_|\[\s*[0-9]{1,3}\s*\]"#
-let specialGT = ["HOIST SAFETY", "DISABLE_AUTO", "GOV_TRIP_CTRL", "INSPECTION_SWITCH_ON", "BKS_OFF_DETECT"]
-let hasErrorText = rows.contains { row in
-let upper = row.uppercased()
-return upper.range(of: errorPattern, options: .regularExpression) != nil
-|| specialGT.contains(where: { upper.contains($0) })
 }
-updateUI {
-if !isStatusScreen || hasErrorText {
-self.clearErrorWork?.cancel()
-self.clearErrorWork = nil
-return
-}
-guard self.clearErrorWork == nil,
-self.detectedError != nil,
-self.manualErrorSearch.isEmpty else { return }
-let work = DispatchWorkItem { [weak self] in
-guard let self = self else { return }
-self.clearErrorWork = nil
-if self.manualErrorSearch.isEmpty {
-self.detectedError = nil
-}
-}
-self.clearErrorWork = work
-DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
-}
-}
-func clearLiftSim() {
-hideLiftSimWork?.cancel()
-hideLiftSimWork = nil
-liftSim = nil
-}
-private func updateLiftSim(lines: [String]) {
-guard selectedBoard != .etc else { return }
-let reading = LiftStatusReader.read(lines: lines)
-var shownFloor: String? = reading.floor
-if let idx = reading.floorIndex {
-if let label = reading.floor {
-floorLabelMap.learn(index: idx, label: label)
-} else {
-shownFloor = floorLabelMap.label(for: idx)
-}
-}
-if reading.isAuto {
-hideLiftSimWork?.cancel()
-hideLiftSimWork = nil
-let isFloorOnRight = reading.floorIndex != nil && reading.floor == nil
-if reading.direction != nil { lastDirectionSeen = Date() }
-var heldDirection: LiftDirection? = nil
-if !isFloorOnRight {
-if let seen = reading.direction {
-heldDirection = seen
-} else if reading.motion == nil && Date().timeIntervalSince(lastDirectionSeen) < 1.5 {
-heldDirection = liftSim?.direction
-}
-}
-let defaultMotion: LiftMotion = heldDirection != nil
-? .closed
-: (reading.isMoveMode
-? .opened
-: ((liftSim?.isMoveMode == true) ? .closed : (liftSim?.motion ?? .closed)))
-let next = LiftSimState(floor: shownFloor ?? liftSim?.floor ?? "--",
-motion: reading.motion ?? defaultMotion,
-direction: heldDirection,
-isMoveMode: reading.isMoveMode)
-if liftSim != next {
-liftSim = next
-}
-if liftSimPreview != next {
-liftSimPreview = next
-}
-} else {
-let isFloorOnRightPreview = reading.floorIndex != nil && reading.floor == nil
-let preview = LiftSimState(floor: shownFloor ?? liftSimPreview.floor,
-motion: reading.motion ?? liftSimPreview.motion,
-direction: isFloorOnRightPreview ? nil : reading.direction,
-isMoveMode: false)
-if liftSimPreview != preview {
-liftSimPreview = preview
-}
-}
-if !reading.isAuto && liftSim != nil && hideLiftSimWork == nil {
-let work = DispatchWorkItem { [weak self] in
-self?.hideLiftSimWork = nil
-self?.liftSim = nil
-}
-hideLiftSimWork = work
-DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
-}
-}
-func clearGroupParam() {
-groupParamWork?.cancel()
-groupParamWork = nil
-pendingGroupParam = nil
-detectedGroupParam = nil
-}
-private func scanGroupParam(l2: String, l3: String, l4: String) {
-guard selectedBoard == .etc else { return }
-let found = GroupParamDatabase.match(line2: l2, line3: l3, line4: l4)
-guard found != pendingGroupParam else { return }
-pendingGroupParam = found
-groupParamWork?.cancel()
-let work = DispatchWorkItem { [weak self] in
-guard let self = self, self.selectedBoard == .etc else { return }
-if self.detectedGroupParam != found {
-self.detectedGroupParam = found
-}
-}
-groupParamWork = work
-DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
-}
+    private func autoClearFixedError(line1: String, rows: [String]) {
+        let isStatusScreen = line1.range(of: #"[0-9]{2}:[0-9]{2}:[0-9]{2}"#, options: .regularExpression) != nil
+        let errorPattern = #"(^|[^A-Z])ER_|\[\s*[0-9]{1,3}\s*\]"#
+        let specialGT = ["HOIST SAFETY", "DISABLE_AUTO", "GOV_TRIP_CTRL", "INSPECTION_SWITCH_ON", "BKS_OFF_DETECT"]
+        let hasErrorText = rows.contains { row in
+            let upper = row.uppercased()
+            return upper.range(of: errorPattern, options: .regularExpression) != nil
+                || specialGT.contains(where: { upper.contains($0) })
+        }
+        
+        if !isStatusScreen || hasErrorText {
+            clearErrorWork?.cancel()
+            clearErrorWork = nil
+            return
+        }
+        guard clearErrorWork == nil else { return }
+        
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.clearErrorWork = nil
+            self.updateUI {
+                if self.detectedError != nil && self.manualErrorSearch.isEmpty {
+                    self.detectedError = nil
+                }
+            }
+        }
+        clearErrorWork = work
+        bleQueue.asyncAfter(deadline: .now() + 3, execute: work)
+    }
+    func clearLiftSim() {
+        bleQueue.async {
+            self.hideLiftSimWork?.cancel()
+            self.hideLiftSimWork = nil
+            self.updateUI {
+                self.liftSim = nil
+            }
+        }
+    }
+    private func updateLiftSim(lines: [String]) {
+        guard activeBoard != .etc else { return }
+        let reading = LiftStatusReader.read(lines: lines)
+        var shownFloor: String? = reading.floor
+        if let idx = reading.floorIndex {
+            if let label = reading.floor {
+                floorLabelMap.learn(index: idx, label: label)
+            } else {
+                shownFloor = floorLabelMap.label(for: idx)
+            }
+        }        
+        if reading.isAuto {
+            hideLiftSimWork?.cancel()
+            hideLiftSimWork = nil
+            let isFloorOnRight = reading.floorIndex != nil && reading.floor == nil
+            if reading.direction != nil { lastDirectionSeen = Date() }
+            
+            updateUI {
+                var heldDirection: LiftDirection? = nil
+                if !isFloorOnRight {
+                    if let seen = reading.direction {
+                        heldDirection = seen
+                    } else if reading.motion == nil && Date().timeIntervalSince(self.lastDirectionSeen) < 1.5 {
+                        heldDirection = self.liftSim?.direction
+                    }
+                }
+                let defaultMotion: LiftMotion = heldDirection != nil
+                    ? .closed
+                    : (reading.isMoveMode
+                        ? .opened
+                        : ((self.liftSim?.isMoveMode == true) ? .closed : (self.liftSim?.motion ?? .closed)))
+                let next = LiftSimState(floor: shownFloor ?? self.liftSim?.floor ?? "--",
+                                        motion: reading.motion ?? defaultMotion,
+                                        direction: heldDirection,
+                                        isMoveMode: reading.isMoveMode)
+                if self.liftSim != next {
+                    self.liftSim = next
+                }
+                if self.liftSimPreview != next {
+                    self.liftSimPreview = next
+                }
+            }
+        } else {
+            let isFloorOnRightPreview = reading.floorIndex != nil && reading.floor == nil
+            updateUI {
+                let preview = LiftSimState(floor: shownFloor ?? self.liftSimPreview.floor,
+                                           motion: reading.motion ?? self.liftSimPreview.motion,
+                                           direction: isFloorOnRightPreview ? nil : reading.direction,
+                                           isMoveMode: false)
+                if self.liftSimPreview != preview {
+                    self.liftSimPreview = preview
+                }
+            }
+            if hideLiftSimWork == nil {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self = self else { return }
+                    self.hideLiftSimWork = nil
+                    self.updateUI {
+                        if self.liftSim != nil {
+                            self.liftSim = nil
+                        }
+                    }
+                }
+                hideLiftSimWork = work
+                bleQueue.asyncAfter(deadline: .now() + 0.6, execute: work)
+            }
+        }
+    }
+
+    func clearGroupParam() {
+        bleQueue.async {
+            self.groupParamWork?.cancel()
+            self.groupParamWork = nil
+            self.pendingGroupParam = nil
+            self.updateUI {
+                self.detectedGroupParam = nil
+            }
+        }
+    }
+    private func scanGroupParam(l2: String, l3: String, l4: String) {
+        guard activeBoard == .etc else { return }
+        let found = GroupParamDatabase.match(line2: l2, line3: l3, line4: l4)
+        guard found != pendingGroupParam else { return }
+        pendingGroupParam = found
+        groupParamWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.activeBoard == .etc else { return }
+            self.updateUI {
+                if self.detectedGroupParam != found {
+                    self.detectedGroupParam = found
+                }
+            }
+        }
+        groupParamWork = work
+        bleQueue.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
 func reEvaluateCurrentError() {
 if !manualErrorSearch.isEmpty {
 detectedError = nil
@@ -1112,210 +1113,229 @@ rawByteRow0 = Array(repeating: 0x20, count: HyundaiHHTProtocol.lcdCols)
 caretX = 0
 caretY = 0
 }
-// MARK: - Điều khiển phím (khóa cứng theo Board đã chọn, dùng 1 bộ mã hex 0x01/0x02/0x04/0x08)
-func touchDownHHTKey(_ keyCode: UInt8) {
-    hapticGenerator.impactOccurred()
-    hapticGenerator.prepare()
-    bleQueue.async {
-        guard self.writeCharacteristic != nil, self.handshakePhase == .established else { return }
-        if self.isFingerDown {
-            if self.currentKey == keyCode { return }
-            self.stopKey()
-        }
-        self.txQueue.removeAll()
-        self.isFingerDown = true
-        self.currentKey = keyCode
-        // Tủ (HRGC) bỏ qua phím đầu tiên nếu đường truyền im lặng quá ~1 s.
-        // Im lặng quá wakeIdleThreshold thì gửi 1 byte 00 "mồi" trước, chờ wakeGap rồi mới gửi phím thật.
-        // Bấm liên tục (đường truyền còn thức) thì gửi phím ngay, không trễ.
-        if Date().timeIntervalSince(self.lastTxTimestamp) > self.wakeIdleThreshold {
-            self.wakeToken += 1
-            let token = self.wakeToken
-            self.wakePending = true
-            self.releaseAfterWake = false
-            self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
-            self.bleQueue.asyncAfter(deadline: .now() + self.wakeGap) { [weak self] in
-                guard let self = self, self.wakePending, self.wakeToken == token,
-                      self.handshakePhase == .established else { return }
-                self.wakePending = false
-                self.sendKeyNow(keyCode)
-                if self.releaseAfterWake {
-                    // Nhả tay trong lúc đang mồi: vẫn gửi đủ 1 lần bấm rồi nhả
-                    self.releaseAfterWake = false
-                    self.stopKey()
-                    self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
-                } else if self.isFingerDown, self.currentKey == keyCode {
-                    self.startKeyRepeat(keyCode)
+    // MARK: - Điều khiển phím (Chuẩn Android: .withoutResponse + chống nuốt phím + Tap cho ETC)
+    func touchDownHHTKey(_ keyCode: UInt8) {
+        hapticGenerator.impactOccurred()
+        hapticGenerator.prepare()
+        bleQueue.async {
+            guard self.writeCharacteristic != nil, self.handshakePhase == .established else { return }
+            
+            // Nhánh ETC: bấm nháy Tap kèm NUL ngắt nhịp
+            if self.useTapKeys {
+                self.isFingerDown = true
+                self.currentKey = keyCode
+                self.keyDownTimestamp = Date()
+                if self.tapQueue.count < 4 {
+                    self.tapQueue.append(keyCode)
                 }
+                if self.nulSinceKey >= self.tapMinNulGap, let nextKey = self.tapQueue.first {
+                    self.tapQueue.removeFirst()
+                    self.nulSinceKey = 0
+                    self.enqueueWrite(nextKey)
+                }
+                return
             }
-        } else {
+            
+            // Nhánh WBVF / GSP: giữ phím chuẩn + giữ lại 1 NUL chống nuốt phím khi bấm nhanh
+            if self.isFingerDown {
+                if self.currentKey == keyCode { return }
+                self.stopKey()
+            }
+            let hasPendingNul = self.txQueue.contains(Data([HyundaiHHTProtocol.keyNUL]))
+            self.txQueue.removeAll()
+            if hasPendingNul {
+                self.txQueue.append(Data([HyundaiHHTProtocol.keyNUL]))
+            }
+            self.isFingerDown = true
+            self.currentKey = keyCode
             self.sendKeyNow(keyCode)
             self.startKeyRepeat(keyCode)
         }
     }
-}
-func touchUpHHTKey(_ keyCode: UInt8) {
-    bleQueue.async {
-        guard self.isFingerDown, self.currentKey == keyCode else { return }
-        if self.wakePending {
-            // Đang chờ gửi phím sau mồi: báo nhả để phím gửi xong rồi nhả ngay
-            self.releaseAfterWake = true
-            return
-        }
-        self.stopKey()
-        if self.handshakePhase == .established {
-            self.txQueue.removeAll()
-            self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
-        }
-    }
-}
-private func sendKeyNow(_ key: UInt8) {
-    lastKeyTx = Date()
-    enqueueWrite(key)
-}
-private func startKeyRepeat(_ key: UInt8) {
-    keyRepeatTimer?.cancel()
-    let start = Date()
-    let timer = DispatchSource.makeTimerSource(queue: bleQueue)
-    timer.schedule(deadline: .now() + tapHoldRepeatDelay, repeating: 0.1)
-    timer.setEventHandler { [weak self] in
-        guard let self = self, self.isFingerDown, self.handshakePhase == .established else { return }
-        if Date().timeIntervalSince(start) > 3.0 {
+
+    func touchUpHHTKey(_ keyCode: UInt8) {
+        bleQueue.async {
+            if self.useTapKeys {
+                if self.currentKey == keyCode {
+                    self.isFingerDown = false
+                    self.currentKey = HyundaiHHTProtocol.keyNUL
+                }
+                return
+            }
+            
+            guard self.isFingerDown, self.currentKey == keyCode else { return }
             self.stopKey()
+            if self.handshakePhase == .established {
+                self.txQueue.removeAll { $0 != Data([HyundaiHHTProtocol.keyNUL]) }
+                self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
+            }
+        }
+    }
+
+    private func sendKeyNow(_ key: UInt8) {
+        lastKeyTx = Date()
+        enqueueWrite(key)
+    }
+
+    private func startKeyRepeat(_ key: UInt8) {
+        keyRepeatTimer?.cancel()
+        let start = Date()
+        let timer = DispatchSource.makeTimerSource(queue: bleQueue)
+        timer.schedule(deadline: .now() + tapHoldRepeatDelay, repeating: 0.1)
+        timer.setEventHandler { [weak self] in
+            guard let self = self, self.isFingerDown, self.handshakePhase == .established else { return }
+            if Date().timeIntervalSince(start) > 3.0 {
+                self.stopKey()
+                self.txQueue.removeAll()
+                self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
+                return
+            }
+            self.isRepeating = true
+            self.sendKeyNow(key)
+        }
+        timer.resume()
+        keyRepeatTimer = timer
+    }
+
+    private func stopKey() {
+        keyRepeatTimer?.cancel()
+        keyRepeatTimer = nil
+        isRepeating = false
+        isFingerDown = false
+        currentKey = HyundaiHHTProtocol.keyNUL
+    }
+
+    func releaseAllKeys() {
+        bleQueue.async {
+            self.stopKey()
+            self.tapQueue.removeAll()
             self.txQueue.removeAll()
-            self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
+            if self.handshakePhase == .established {
+                self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
+            }
+        }
+    }
+    private func sendKeyByte(_ key: UInt8) {
+        nulSinceKey = 0
+        enqueueWrite(key)
+    }
+    private func sendNulByte() {
+        if txQueue.count >= 2,
+           txQueue[txQueue.count - 1] == Data([HyundaiHHTProtocol.keyNUL]),
+           txQueue[txQueue.count - 2] == Data([HyundaiHHTProtocol.keyNUL]) {
             return
         }
-        self.isRepeating = true
-        self.sendKeyNow(key)
+        enqueueWrite(HyundaiHHTProtocol.keyNUL)
     }
-    timer.resume()
-    keyRepeatTimer = timer
-}
-private func stopKey() {
-    wakePending = false
-    releaseAfterWake = false
-    keyRepeatTimer?.cancel()
-    keyRepeatTimer = nil
-    isRepeating = false
-    isFingerDown = false
-    currentKey = HyundaiHHTProtocol.keyNUL
-}
-func releaseAllKeys() {
-    bleQueue.async {
-        self.stopKey()
-        self.tapQueue.removeAll()
-        self.txQueue.removeAll()
-        if self.handshakePhase == .established {
-            self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
+
+    private func tapProtocolTick() {
+        if isFingerDown && Date().timeIntervalSince(keyDownTimestamp) > 10.0 {
+            isFingerDown = false
         }
+        if !tapQueue.isEmpty {
+            if nulSinceKey >= tapMinNulGap {
+                sendKeyByte(tapQueue.removeFirst())
+            } else {
+                sendNulByte()
+            }
+            return
+        }
+        if isFingerDown && currentKey != HyundaiHHTProtocol.keyNUL &&
+           Date().timeIntervalSince(keyDownTimestamp) > tapHoldRepeatDelay {
+            if nulSinceKey >= tapMinNulGap {
+                sendKeyByte(currentKey)
+            } else {
+                sendNulByte()
+            }
+            return
+        }
+        if !isFingerDown { currentKey = HyundaiHHTProtocol.keyNUL }
+        sendNulByte()
     }
-}
-private func sendTapIfAllowed() {
-guard useTapKeys, handshakePhase == .established,
-!tapQueue.isEmpty, nulSinceKey >= tapMinNulGap else { return }
-sendKeyByte(tapQueue.removeFirst())
-}
-private func sendKeyByte(_ key: UInt8) {
-nulSinceKey = 0
-enqueueWrite(key)
-}
-private func sendNulByte() {
-nulSinceKey = min(nulSinceKey + 1, 99)
-if txQueue.count >= 2,
-txQueue[txQueue.count - 1] == Data([HyundaiHHTProtocol.keyNUL]),
-txQueue[txQueue.count - 2] == Data([HyundaiHHTProtocol.keyNUL]) {
-return
-}
-enqueueWrite(HyundaiHHTProtocol.keyNUL)
-}
-private func tapProtocolTick() {
-if isFingerDown && Date().timeIntervalSince(keyDownTimestamp) > 10.0 {
-isFingerDown = false
-}
-if !tapQueue.isEmpty {
-if nulSinceKey >= tapMinNulGap {
-sendKeyByte(tapQueue.removeFirst())
-} else {
-sendNulByte()
-}
-return
-}
-if isFingerDown && currentKey != HyundaiHHTProtocol.keyNUL &&
-Date().timeIntervalSince(keyDownTimestamp) > tapHoldRepeatDelay {
-if nulSinceKey >= tapMinNulGap {
-sendKeyByte(currentKey)
-} else {
-sendNulByte()
-}
-return
-}
-if !isFingerDown { currentKey = HyundaiHHTProtocol.keyNUL }
-sendNulByte()
-}
-private func startHeartbeat() {
-heartbeatTimer?.cancel()
-heartbeatTimer = nil
-guard let interval = heartbeatInterval() else { return }
-let timer = DispatchSource.makeTimerSource(queue: bleQueue)
-timer.schedule(deadline: .now() + interval, repeating: interval)
-timer.setEventHandler { [weak self] in
-self?.protocolTick()
-}
-timer.resume()
-heartbeatTimer = timer
-}
-private func protocolTick() {
-    guard handshakePhase == .established else { return }
-    if useTapKeys {
-        tapProtocolTick()
-        return
+
+    private func startHeartbeat() {
+        heartbeatTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: bleQueue)
+        timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
+        timer.setEventHandler { [weak self] in
+            self?.protocolTick()
+        }
+        timer.resume()
+        heartbeatTimer = timer
     }
-    // Heartbeat chỉ gửi 00; không chen vào lúc đang lặp phím hoặc vừa gửi phím
-    guard !isRepeating, Date().timeIntervalSince(lastKeyTx) >= 0.1 else { return }
-    enqueueWrite(HyundaiHHTProtocol.keyNUL)
-}
-private func enqueueWrite(_ byte: UInt8) {
-enqueuePacket(Data([byte]))
-}
-private func enqueuePacket(_ packet: Data) {
-    if handshakePhase == .established {
-        let isNul = (packet == Data([HyundaiHHTProtocol.keyNUL]))
-        if !isNul {
-            txQueue.removeAll { $0 == Data([HyundaiHHTProtocol.keyNUL]) }
+
+    private func protocolTick() {
+        guard handshakePhase == .established else { return }
+        if useTapKeys {
+            tapProtocolTick()
+            return
+        }
+        guard !isRepeating, Date().timeIntervalSince(lastKeyTx) >= 0.1 else { return }
+        enqueueWrite(HyundaiHHTProtocol.keyNUL)
+    }
+
+    private func enqueueWrite(_ byte: UInt8) {
+        enqueuePacket(Data([byte]))
+    }
+
+    private func enqueuePacket(_ packet: Data) {
+        if handshakePhase == .established {
+            let isNul = (packet == Data([HyundaiHHTProtocol.keyNUL]))
+            if !isNul {
+                var keptOneNul = false
+                txQueue.removeAll { item in
+                    if item == Data([HyundaiHHTProtocol.keyNUL]) {
+                        if !keptOneNul {
+                            keptOneNul = true
+                            return false
+                        }
+                        return true
+                    }
+                    return false
+                }
+            } else {
+                if !txQueue.isEmpty && !useTapKeys { return }
+            }
+            if txQueue.count >= 4 {
+                txQueue.removeFirst()
+            }
+        }
+        txQueue.append(packet)
+        pumpWrites()
+    }
+
+    private func pumpWrites() {
+        if writeInFlight && Date().timeIntervalSince(writeInFlightSince) > 1.0 {
+            writeInFlight = false
+        }
+        guard !writeInFlight, !txQueue.isEmpty,
+              let peripheral = connectedPeripheral,
+              let char = writeCharacteristic else { return }
+        let packet = txQueue.removeFirst()
+        lastTxTimestamp = Date()
+        recordTX(packet)
+        
+        // Đếm chính xác số byte NUL thực tế đã đẩy xuống BLE (chuẩn nhịp ngắt phím Android)
+        if packet == Data([HyundaiHHTProtocol.keyNUL]) {
+            nulSinceKey = min(nulSinceKey + 1, 99)
         } else {
-            if !txQueue.isEmpty { return }
+            nulSinceKey = 0
         }
-        if txQueue.count >= 3 {
-            txQueue.removeFirst()
+        
+        // Ưu tiên .withoutResponse chuẩn Android để giảm độ trễ phím
+        if char.properties.contains(.writeWithoutResponse) {
+            peripheral.writeValue(packet, for: char, type: .withoutResponse)
+            if !txQueue.isEmpty {
+                bleQueue.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+                    self?.pumpWrites()
+                }
+            }
+        } else {
+            writeInFlight = true
+            writeInFlightSince = Date()
+            peripheral.writeValue(packet, for: char, type: .withResponse)
         }
     }
-    txQueue.append(packet)
-    pumpWrites()
-}
-private func pumpWrites() {
-if writeInFlight && Date().timeIntervalSince(writeInFlightSince) > 1.0 {
-writeInFlight = false
-}
-guard !writeInFlight, !txQueue.isEmpty,
-let peripheral = connectedPeripheral,
-let char = writeCharacteristic else { return }
-let packet = txQueue.removeFirst()
-lastTxTimestamp = Date()
-recordTX(packet)
-if char.properties.contains(.write) {
-writeInFlight = true
-writeInFlightSince = Date()
-peripheral.writeValue(packet, for: char, type: .withResponse)
-} else {
-peripheral.writeValue(packet, for: char, type: .withoutResponse)
-if !txQueue.isEmpty {
-bleQueue.asyncAfter(deadline: .now() + 0.02) { [weak self] in
-self?.pumpWrites()
-}
-}
-}
-}
 private func startRSSITimer() {
 rssiTimer?.cancel()
 let timer = DispatchSource.makeTimerSource(queue: bleQueue)
@@ -1338,9 +1358,7 @@ handshakeTimeoutWork = nil
 stopKey()
 tapQueue.removeAll()
 nulSinceKey = 99
-useTapKeys = false
 txQueue.removeAll()
 writeInFlight = false
-rxPending = Data()
 }
 }

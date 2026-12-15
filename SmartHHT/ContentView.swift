@@ -5,6 +5,7 @@ import AVFoundation
 import ReplayKit
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var ble = HyundaiBLEManager()
     @StateObject private var recorder = ScreenRecorder()
     @AppStorage("appLanguage") private var languageRaw: String = "vi"
@@ -133,6 +134,11 @@ struct ContentView: View {
                 selectedSignal = nil
                 showErrorGuide = false
                 ble.resetAllSpecs()
+            }
+        }
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase != .active {
+                ble.releaseAllKeys()
             }
         }
     }
@@ -770,16 +776,14 @@ private var settingsMenu: some View {
         isConnected: ble.isConnected,
         isRecording: recorder.isRecording,
         isKeypadUnlocked: isKeypadUnlocked,
-        txMonitorEnabled: ble.txMonitorEnabled,
-        heartbeatMode: ble.heartbeatMode,
+        txMonitorEnabled: ble.txMonitorEnabled,       
         doorSimMode: doorSimMode,
         languageRaw: languageRaw,
         onScan: toggleScan,
         onCapture: captureScreen,
         onRecord: toggleRecording,
         onKeypadLock: toggleKeypadLock,
-        onTxMonitor: { ble.setTxMonitor($0) },
-        onHeartbeat: { ble.setHeartbeatMode($0) },
+        onTxMonitor: { ble.setTxMonitor($0) },       
         onDoorSimMode: { doorSimMode = $0 },
         onLanguage: { languageRaw = $0 }
     )
@@ -1138,16 +1142,14 @@ struct SettingsMenuView: View, Equatable {
     let isConnected: Bool
     let isRecording: Bool
     let isKeypadUnlocked: Bool
-    let txMonitorEnabled: Bool
-    let heartbeatMode: String
+    let txMonitorEnabled: Bool  
     let doorSimMode: String
     let languageRaw: String
     let onScan: () -> Void
     let onCapture: () -> Void
     let onRecord: () -> Void
     let onKeypadLock: () -> Void
-    let onTxMonitor: (Bool) -> Void
-    let onHeartbeat: (String) -> Void
+    let onTxMonitor: (Bool) -> Void    
     let onDoorSimMode: (String) -> Void
     let onLanguage: (String) -> Void
 
@@ -1155,8 +1157,7 @@ struct SettingsMenuView: View, Equatable {
         a.isConnected == b.isConnected &&
         a.isRecording == b.isRecording &&
         a.isKeypadUnlocked == b.isKeypadUnlocked &&
-        a.txMonitorEnabled == b.txMonitorEnabled &&
-        a.heartbeatMode == b.heartbeatMode &&
+        a.txMonitorEnabled == b.txMonitorEnabled &&        
         a.doorSimMode == b.doorSimMode &&
         a.languageRaw == b.languageRaw
     }
@@ -1183,16 +1184,6 @@ struct SettingsMenuView: View, Equatable {
             Toggle(isOn: Binding(get: { txMonitorEnabled }, set: { onTxMonitor($0) })) {
                 Label(tr("Theo dõi byte gửi/nhận", "Byte monitor (TX/RX)"), systemImage: "list.bullet.rectangle")
             }
-            Picker(selection: Binding(get: { heartbeatMode }, set: { onHeartbeat($0) })) {
-                Text(tr("Tự động (ETC 0,5 s, bo khác 0,1 s)", "Auto (ETC 0.5 s, others 0.1 s)")).tag("auto")
-                Text(tr("Chậm 0,5 s", "Slow 0.5 s")).tag("slow")
-                Text(tr("Nhanh 0,1 s", "Fast 0.1 s")).tag("fast")
-                Text(tr("Tắt", "Off")).tag("off")
-            } label: {
-                Label(tr("Heartbeat", "Heartbeat"), systemImage: "waveform.path.ecg")
-            }
-            .pickerStyle(.menu)
-            Divider()
             Picker(selection: Binding(get: { doorSimMode }, set: { onDoorSimMode($0) })) {
                 Label(tr("Tự động (khi chạy auto)", "Automatic (auto run)"), systemImage: "wand.and.stars").tag("auto")
                 Label(tr("Luôn hiện", "Always show"), systemImage: "eye.fill").tag("always")
