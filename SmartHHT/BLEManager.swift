@@ -13,6 +13,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     @Published var selectedBoard: SelectedBoardType = .wbvf
     @Published var cabinetType: ElevatorCabinetType = .wb {
         didSet {
+            syncScanContext()
             reEvaluateCurrentError()
         }
     }
@@ -27,7 +28,8 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             if historyLine3Only && inverterErrorMode { inverterErrorMode = false }
             if historyLine3Only && ctcFaultMode { ctcFaultMode = false }
             detectedError = nil
-            requestErrorScanFromModeChange()
+            syncScanContext()
+            scanErrorsFromLCD()
         }
     }
     @Published var detectedCTCErrorID: String? = nil
@@ -36,6 +38,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             if ctcFaultMode && historyLine3Only { historyLine3Only = false }
             if ctcFaultMode && inverterErrorMode { inverterErrorMode = false }
             detectedCTCErrorID = nil
+            syncScanContext()
             if !manualErrorSearch.isEmpty {
                 searchErrorManual(manualErrorSearch)
             } else {
@@ -49,6 +52,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             if inverterErrorMode && historyLine3Only { historyLine3Only = false }
             if inverterErrorMode && ctcFaultMode { ctcFaultMode = false }
             detectedInverterError = nil
+            syncScanContext()
             if !manualErrorSearch.isEmpty {
                 searchErrorManual(manualErrorSearch)
             } else {
@@ -83,8 +87,11 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var txQueue: [Data] = []
     private var writeInFlight = false
     private var writeInFlightSince: Date = .distantPast
+    private var pumpRetryScheduled = false
+    private var connectionTimeoutWork: DispatchWorkItem?   // timeout kết nối / discover, chỉ bleQueue
 
     let lcd = LCDDisplayModel()
+    // line1..line4: chỉ truy cập trên bleQueue sau khi khởi tạo
     private(set) var line1: String = "  HYUNDAI ELEVATOR  "
     private(set) var line2: String = "      VIET NAM      "
     private(set) var line3: String = "   SMART HHT PRO    "
@@ -100,6 +107,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var flushScheduled = false
     private var isStreaming = false
     private var lastAdvUpdate: [UUID: Date] = [:]
+    private var scanStopWork: DispatchWorkItem?   // chỉ bleQueue
     private let lcdFlushInterval: TimeInterval = 0.03
     private let bleQueue = DispatchQueue(label: "com.hyundai.hht.bleQueue", qos: .userInteractive)
     private var centralManager: CBCentralManager!
@@ -222,6 +230,12 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
  func resetAllSpecs() {
         clearGroupParam()
+        clearLiftSim()
+        bleQueue.async {
+            // floorLabelMap và lastDirectionSeen chỉ được đụng tới trên bleQueue
+            self.floorLabelMap.reset()
+            self.lastDirectionSeen = .distantPast
+        }
         updateUI {
             self.projectNo = "--"
             self.maxFloor = "--"
@@ -235,8 +249,6 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             self.ctcFaultMode = false
             self.detectedCTCErrorID = nil
             self.detectedGroupParam = nil
-            self.clearLiftSim()
-            self.floorLabelMap.reset()
         }
     }
 
@@ -285,11 +297,12 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         guard lines.count == 4 else { return }
         let shown = stabilizeCol0Blink(lines)
         let rows = shown.map { LCDRow(text: $0) }
+        // line1..line4 chỉ đọc/ghi trên bleQueue (publishLCD luôn chạy ở đó), dùng cho dò lỗi
+        line1 = lines[0]
+        line2 = lines[1]
+        line3 = lines[2]
+        line4 = lines[3]
         updateUI {
-            self.line1 = lines[0]
-            self.line2 = lines[1]
-            self.line3 = lines[2]
-            self.line4 = lines[3]
             if self.lcd.rows != rows {
                 self.lcd.rows = rows
             }
@@ -317,18 +330,21 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
                 self.isScanning = true
                 self.statusText = "Scanning..."
             }
+            self.scanStopWork?.cancel()
             self.centralManager.scanForPeripherals(
                 withServices: nil,
                 options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
             )
-            self.bleQueue.asyncAfter(deadline: .now() + 8) {
-                if self.isScanning { self.stopScan() }
-            }
+            let stopWork = DispatchWorkItem { [weak self] in self?.stopScan() }
+            self.scanStopWork = stopWork
+            self.bleQueue.asyncAfter(deadline: .now() + 8, execute: stopWork)
         }
     }
 
     func stopScan() {
         bleQueue.async {
+            self.scanStopWork?.cancel()
+            self.scanStopWork = nil
             self.centralManager.stopScan()
             self.updateUI {
                 self.isScanning = false
@@ -358,6 +374,8 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     func connect(to peripheral: CBPeripheral, board: SelectedBoardType) {
         bleQueue.async {
+            self.scanStopWork?.cancel()
+            self.scanStopWork = nil
             self.centralManager.stopScan()
             self.stopTimers()
             
@@ -387,6 +405,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             }
             
             self.centralManager.connect(peripheral, options: nil)
+            self.armConnectionTimeout(10, reason: "Connect timeout")
         }
     }
 
@@ -419,6 +438,8 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             HyundaiHHTProtocol.rn4870Service,
             HyundaiHHTProtocol.nrfService
         ])
+        // Không thấy service / characteristic hợp lệ thì handshake không bao giờ bắt đầu
+        armConnectionTimeout(5, reason: "No BLE service")
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
@@ -438,6 +459,49 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             self.statusText = "Offline"
         }
     }
+    // MARK: - Kết nối thất bại / quá hạn
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard peripheral.identifier == connectedPeripheral?.identifier else { return }
+        failConnection("Connect failed")
+    }
+
+    private func armConnectionTimeout(_ seconds: TimeInterval, reason: String) {
+        connectionTimeoutWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.connectedPeripheral != nil,
+                  self.handshakePhase == .idle else { return }
+            self.failConnection(reason)
+        }
+        connectionTimeoutWork = work
+        bleQueue.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    // Hủy kết nối đang dở và đưa giao diện về Offline. Chỉ gọi trên bleQueue.
+    private func failConnection(_ reason: String) {
+        stopTimers()
+        handshakePhase = .idle
+        handshakeBuffer = Data()
+        writeCharacteristic = nil
+        readCharacteristic = nil
+        isStreaming = false
+        if let p = connectedPeripheral {
+            p.delegate = nil
+            if p.state == .connected || p.state == .connecting {
+                centralManager.cancelPeripheralConnection(p)
+            }
+        }
+        connectedPeripheral = nil
+        func pad(_ t: String) -> String {
+            t.padding(toLength: HyundaiHHTProtocol.lcdCols, withPad: " ", startingAt: 0)
+        }
+        setLCD(l1: pad("CONNECT FAILED!"), l2: pad(reason.uppercased()), l3: pad(""), l4: pad(""))
+        updateUI {
+            self.isConnected = false
+            self.currentRSSI = 0
+            self.statusText = reason
+        }
+    }
+
 func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
 let val = RSSI.intValue
 if error == nil && val != 127 {
@@ -447,7 +511,14 @@ self.currentRSSI = val
 }
 }
 func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-guard let services = peripheral.services else { return }
+if error != nil {
+failConnection("Service error")
+return
+}
+guard let services = peripheral.services, !services.isEmpty else {
+failConnection("No BLE service")
+return
+}
 for service in services {
 if service.uuid == HyundaiHHTProtocol.hm10Service {
 peripheral.discoverCharacteristics([HyundaiHHTProtocol.hm10Char], for: service)
@@ -461,6 +532,10 @@ peripheral.discoverCharacteristics([HyundaiHHTProtocol.nrfWriteChar, HyundaiHHTP
 }
 }
 func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+if error != nil {
+failConnection("Characteristic error")
+return
+}
 guard let characteristics = service.characteristics else { return }
 for char in characteristics {
 if char.uuid == HyundaiHHTProtocol.hm10Char || char.uuid == HyundaiHHTProtocol.rn4870Char {
@@ -486,6 +561,8 @@ func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor charac
 // MARK: - Quy trình bắt tay chuẩn Android (Gộp tự động WBVF -> WBVF2)
     private func startHyundaiHandshake() {
         guard isStreaming, writeCharacteristic != nil, handshakePhase == .idle else { return }
+        connectionTimeoutWork?.cancel()
+        connectionTimeoutWork = nil
         handshakeGen += 1
         handshakeNoEcho = false
         if txMonitorFlag {
@@ -663,14 +740,32 @@ guard self.isStreaming, self.handshakePhase == .established else { return }
 self.flushLCD()
 }
 }
-private var errorScanGen = 0
-
-private func requestErrorScanFromModeChange() {
-    bleQueue.async {
-        self.errorScanGen += 1
-        self.scanErrorsFromLCD()
+    // MARK: - Ngữ cảnh dò lỗi (an toàn luồng)
+    // Các cờ chế độ là @Published nên chỉ main được ghi. Việc dò lỗi chạy trên bleQueue,
+    // nên nó đọc bản sao này (chỉ bleQueue được đụng tới), cập nhật qua syncScanContext().
+    private struct ErrorScanContext {
+        var ctcFault = false
+        var inverter = false
+        var history = false
+        var cabinet: ElevatorCabinetType = .wb
+        var gen = 0
     }
-}
+    private var scanContext = ErrorScanContext()   // chỉ bleQueue
+    private var uiScanGen = 0                      // chỉ main; tăng mỗi lần đổi chế độ để bỏ kết quả dò cũ
+
+    // Gọi trên main (từ didSet của các cờ chế độ và cabinetType)
+    private func syncScanContext() {
+        uiScanGen += 1
+        let ctx = ErrorScanContext(ctcFault: ctcFaultMode, inverter: inverterErrorMode,
+                                   history: historyLine3Only, cabinet: cabinetType, gen: uiScanGen)
+        bleQueue.async { self.scanContext = ctx }
+    }
+
+    // Gọi từ bất kỳ luồng nào: việc dò thật sự luôn chạy trên bleQueue
+    func scanErrorsFromLCD() {
+        bleQueue.async { self.runErrorScan(l2: nil, l3: nil, l4: nil) }
+    }
+
 private func flushLCD() {
     let l1 = String(screenBuffer.item(at: 0) ?? [])
     let l2 = String(screenBuffer.item(at: 1) ?? [])
@@ -681,21 +776,24 @@ private func flushLCD() {
         extractElevatorSpecs(line3: l3, line4: l4)
         updateLiftSim(lines: [l1, l2, l3, l4])
     }
-    scanErrorsFromLCD(l2: l2, l3: l3, l4: l4)
+    runErrorScan(l2: l2, l3: l3, l4: l4)
     autoClearFixedError(line1: l1, rows: [l2, l3, l4])
     if activeBoard == .etc {
-        updateUI { self.scanGroupParam(l2: l2, l3: l3, l4: l4) }
+        scanGroupParam(l2: l2, l3: l3, l4: l4)   // đã ở bleQueue, không nhảy sang main
     }
     publishLCD([l1, l2, l3, l4])
 }
-func scanErrorsFromLCD(l2: String? = nil, l3: String? = nil, l4: String? = nil) {
-let scanToken = self.errorScanGen
+// Chỉ chạy trên bleQueue: đọc ngữ cảnh (scanContext) và line1..4, không đọc @Published
+private func runErrorScan(l2: String?, l3: String?, l4: String?) {
+let ctx = scanContext
+let scanToken = ctx.gen
+let cabinet = ctx.cabinet
 let row2 = l2 ?? line2
 let row3 = l3 ?? line3
 let row4 = l4 ?? line4
 // Dò lỗi CTC trước bộ lọc mục tủ nhóm, để dòng 3 dạng đánh số không bị bỏ qua
-if ctcFaultMode {
-if let ctc = CTCErrorDatabase.match(lines: [row3], cabinet: cabinetType) {
+if ctx.ctcFault {
+if let ctc = CTCErrorDatabase.match(lines: [row3], cabinet: cabinet) {
 updateUI {
 guard self.ctcFaultMode, self.manualErrorSearch.isEmpty else { return }
 if self.detectedCTCErrorID != ctc.id { self.detectedCTCErrorID = ctc.id }
@@ -704,8 +802,8 @@ if self.detectedCTCErrorID != ctc.id { self.detectedCTCErrorID = ctc.id }
 return
 }
 if GroupParamDatabase.isSubItemRow(row3) { return }
-if inverterErrorMode {
-if let inv = InverterErrorDatabase.match(line3: row3, cabinet: cabinetType) {
+if ctx.inverter {
+if let inv = InverterErrorDatabase.match(line3: row3, cabinet: cabinet) {
 updateUI {
 guard self.inverterErrorMode, self.manualErrorSearch.isEmpty else { return }
 if self.detectedInverterError != inv { self.detectedInverterError = inv }
@@ -713,7 +811,7 @@ if self.detectedInverterError != inv { self.detectedInverterError = inv }
 }
 return
 }
-let db = ElevatorErrorDatabase.shared.errors(for: cabinetType)
+let db = ElevatorErrorDatabase.shared.errors(for: cabinet)
 var found: [ElevatorErrorDetail] = []
 func add(_ e: ElevatorErrorDetail) {
 if !found.contains(where: { $0.id == e.id }) { found.append(e) }
@@ -728,7 +826,7 @@ let u4 = row4.uppercased()
 return u3.range(of: #"^\([0-9]+\)"#, options: .regularExpression) != nil
 || u4.range(of: #"CODE:\s*[0-9]{1,3}"#, options: .regularExpression) != nil
 }()
-let useHistoryBranch = historyLine3Only && isHistoryScreen
+let useHistoryBranch = ctx.history && isHistoryScreen
 var historyScreenComplete = false
 if useHistoryBranch {
 let u4 = row4.uppercased().trimmingCharacters(in: .whitespaces)
@@ -762,7 +860,7 @@ return prefixed.count == 1 ? prefixed[0] : nil
 if let match = findByName(in: db) {
 add(match)
 } else if lcdName.hasPrefix("ER"), let num = historyCode {
-add(ElevatorErrorDetail(id: cabinetType.rawValue + "-LCD-" + lcdName + "-" + String(num),
+add(ElevatorErrorDetail(id: cabinet.rawValue + "-LCD-" + lcdName + "-" + String(num),
 code: num,
 errorName: cleanRow3Name,
 condition: "Đang cập nhật",
@@ -806,7 +904,7 @@ add(match)
 guard !found.isEmpty else {
 if useHistoryBranch && historyScreenComplete {
 updateUI {
-guard self.errorScanGen == scanToken,
+guard self.uiScanGen == scanToken,
       self.historyLine3Only,
       self.manualErrorSearch.isEmpty else { return }
 if self.detectedError != nil { self.detectedError = nil }
@@ -816,10 +914,10 @@ return
 }
 let candidates = found
 let isHistoryMode = useHistoryBranch
-let expectedQuery = self.manualErrorSearch
 updateUI {
-    guard self.errorScanGen == scanToken,
-          self.manualErrorSearch == expectedQuery else { return }
+    // Đang tra cứu thủ công thì kết quả dò từ LCD không được ghi đè
+    guard self.uiScanGen == scanToken,
+          self.manualErrorSearch.isEmpty else { return }
     if !isHistoryMode, let current = self.detectedError, candidates.contains(where: { $0.id == current.id }) { return }
     self.detectedError = candidates[0]
 }
@@ -878,13 +976,14 @@ updateUI {
             hideLiftSimWork = nil
             let isFloorOnRight = reading.floorIndex != nil && reading.floor == nil
             if reading.direction != nil { lastDirectionSeen = Date() }
+            let directionSeenRecently = Date().timeIntervalSince(lastDirectionSeen) < 1.5
             
             updateUI {
                 var heldDirection: LiftDirection? = nil
                 if !isFloorOnRight {
                     if let seen = reading.direction {
                         heldDirection = seen
-                    } else if reading.motion == nil && Date().timeIntervalSince(self.lastDirectionSeen) < 1.5 {
+                    } else if reading.motion == nil && directionSeenRecently {
                         heldDirection = self.liftSim?.direction
                     }
                 }
@@ -976,22 +1075,25 @@ func searchErrorManual(_ query: String) {
 let q = query.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
 if ctcFaultMode {
 if q.isEmpty {
+detectedCTCErrorID = nil   // bỏ kết quả tra cứu cũ rồi dò lại từ LCD
 scanErrorsFromLCD()
-} else if let ctc = CTCErrorDatabase.search(q, cabinet: cabinetType) {
-detectedCTCErrorID = ctc.id
+} else {
+detectedCTCErrorID = CTCErrorDatabase.search(q, cabinet: cabinetType)?.id   // không khớp thì xóa kết quả cũ
 }
 return
 }
 if inverterErrorMode {
 if q.isEmpty {
+detectedInverterError = nil
 scanErrorsFromLCD()
-} else if let inv = InverterErrorDatabase.search(q, cabinet: cabinetType) {
-detectedInverterError = inv
+} else {
+detectedInverterError = InverterErrorDatabase.search(q, cabinet: cabinetType)
 }
 return
 }
 let db = ElevatorErrorDatabase.shared.errors(for: cabinetType)
 guard !q.isEmpty else {
+detectedError = nil
 scanErrorsFromLCD()
 return
 }
@@ -1005,6 +1107,8 @@ if let match = db.first(where: {
     $0.errorName.uppercased().replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "").contains(cleanQ)
 }) {
 detectedError = match
+} else {
+detectedError = nil   // gõ mã sai thì không giữ lại lỗi trước đó
 }
 }
 private func syncDoorZoneFromLCD(row0Bytes: [UInt8], line1: String) {
@@ -1310,7 +1414,22 @@ caretY = 0
         guard !writeInFlight, !txQueue.isEmpty,
               let peripheral = connectedPeripheral,
               let char = writeCharacteristic else { return }
-        let packet = txQueue.removeFirst()
+        let useNoResponse = char.properties.contains(.writeWithoutResponse)
+        // Bộ đệm BLE đầy: iOS sẽ âm thầm bỏ gói. Giữ gói trong hàng đợi, chờ peripheralIsReady
+        // (kèm một lần thử lại phòng khi callback không tới).
+        if useNoResponse && !peripheral.canSendWriteWithoutResponse {
+            schedulePumpRetry(after: 0.05)
+            return
+        }
+        var packet = txQueue.removeFirst()
+        // Gói dài hơn MTU (ví dụ gói PCB 22 byte trên module chỉ nhận 20 byte) thì tách ra gửi nối tiếp
+        if useNoResponse {
+            let maxLen = max(1, peripheral.maximumWriteValueLength(for: .withoutResponse))
+            if packet.count > maxLen {
+                txQueue.insert(Data(packet.dropFirst(maxLen)), at: 0)
+                packet = Data(packet.prefix(maxLen))
+            }
+        }
         lastTxTimestamp = Date()
         recordTX(packet)
         
@@ -1322,12 +1441,10 @@ caretY = 0
         }
         
         // Ưu tiên .withoutResponse chuẩn Android để giảm độ trễ phím
-        if char.properties.contains(.writeWithoutResponse) {
+        if useNoResponse {
             peripheral.writeValue(packet, for: char, type: .withoutResponse)
             if !txQueue.isEmpty {
-                bleQueue.asyncAfter(deadline: .now() + 0.02) { [weak self] in
-                    self?.pumpWrites()
-                }
+                schedulePumpRetry(after: 0.02)
             }
         } else {
             writeInFlight = true
@@ -1335,6 +1452,22 @@ caretY = 0
             peripheral.writeValue(packet, for: char, type: .withResponse)
         }
     }
+    // Chỉ một lần hẹn pumpWrites tại một thời điểm, tránh dồn nhiều callback
+    private func schedulePumpRetry(after delay: TimeInterval) {
+        guard !pumpRetryScheduled else { return }
+        pumpRetryScheduled = true
+        bleQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self else { return }
+            self.pumpRetryScheduled = false
+            self.pumpWrites()
+        }
+    }
+
+    // iOS gọi khi bộ đệm ghi .withoutResponse trống trở lại
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        pumpWrites()
+    }
+
 private func startRSSITimer() {
 rssiTimer?.cancel()
 let timer = DispatchSource.makeTimerSource(queue: bleQueue)
@@ -1347,6 +1480,8 @@ timer.resume()
 rssiTimer = timer
 }
 private func stopTimers() {
+connectionTimeoutWork?.cancel()
+connectionTimeoutWork = nil
 handshakeGen += 1
 heartbeatTimer?.cancel()
 heartbeatTimer = nil

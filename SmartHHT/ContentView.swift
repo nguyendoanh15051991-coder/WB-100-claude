@@ -21,8 +21,13 @@ struct ContentView: View {
     // Mặc định ban đầu không tích chọn tab nào
     @State private var showGPIO = false
     @State private var showError = false
-    // Tab CTC (tủ cửa): chọn thì GPIO tự ẩn, TROUBLE vẫn dùng được
-    @State private var showCTC = false
+    // Tab CTC (tủ cửa): chọn thì GPIO tự ẩn, TROUBLE vẫn dùng được.
+    // Chỉ có MỘT nguồn trạng thái là ble.ctcFaultMode: nút tab CTC và ô "Fault CTC" cùng đọc/ghi nó,
+    // nên không thể lệch nhau (trước đây showCTC và ctcFaultMode là hai biến riêng).
+    private var showCTC: Bool { ble.ctcFaultMode }
+    private var showCTCBinding: Binding<Bool> {
+        Binding(get: { ble.ctcFaultMode }, set: { ble.ctcFaultMode = $0 })
+    }
     @State private var ctcOperation: CTCOperation? = nil
     // Mô phỏng cửa: "auto" = chỉ hiện khi thang chạy auto, "always" = luôn hiện, "off" = ẩn
     @AppStorage("doorSimMode") private var doorSimMode: String = "auto"
@@ -120,16 +125,11 @@ struct ContentView: View {
         } message: {
             Text(recorderErrorText)
         }
-        // Bật tab CTC = tự dò lỗi CTC trong TROUBLE
-        .onChange(of: showCTC) { isOn in
-            ble.ctcFaultMode = isOn
-        }
         .onChange(of: ble.isConnected) { connected in
             if !connected {
                 isKeypadUnlocked = false
                 showGPIO = false
                 showError = false
-                showCTC = false
                 ctcOperation = nil
                 selectedSignal = nil
                 showErrorGuide = false
@@ -162,7 +162,7 @@ struct ContentView: View {
             showGPIO = false
             selectedSignal = nil
         } else if title == "GPIO" {
-            showCTC = false
+            ble.ctcFaultMode = false
         }
     }
 
@@ -170,7 +170,7 @@ struct ContentView: View {
         HStack(spacing: 6) {
             panelToggleButton(title: "GPIO", isOn: $showGPIO)
             panelToggleButton(title: "TROUBLE", isOn: $showError)
-            panelToggleButton(title: "CTC", isOn: $showCTC)
+            panelToggleButton(title: "CTC", isOn: showCTCBinding)
         }
         .padding(.horizontal, 12)
     }
@@ -524,6 +524,8 @@ private var ctcFaultModeButton: some View {
 Button(action: {
 UIImpactFeedbackGenerator(style: .light).impactOccurred()
 ble.ctcFaultMode.toggle()
+// Bật CTC từ ô này cũng phải ẩn GPIO như khi bấm tab CTC
+if ble.ctcFaultMode { enforceCTCPanels(selected: "CTC") }
 }) {
 HStack(spacing: 4) {
 Image(systemName: ble.ctcFaultMode ? "checkmark.square.fill" : "square")
@@ -582,8 +584,8 @@ Text("Fault History")
 }
 private var errorSearchClearButton: some View {
 Button(action: {
+// onChange của ô nhập sẽ gọi searchErrorManual("") và tự quét lại LCD
 ble.manualErrorSearch = ""
-ble.scanErrorsFromLCD()
 }) {
 Image(systemName: "xmark.circle.fill")
 .font(.caption2)
@@ -596,24 +598,33 @@ if ble.ctcFaultMode {
 if let ctc = shownCTCError {
 inverterErrorContentView(ctc)
 } else {
-Text(tr("Bạn có thể nhập tên lỗi vào ô trên để tra cứu.", "You can also type the error name above."))
-.font(.system(size: 10.5 * textScale))
-.foregroundColor(.gray)
+errorHintText("Bạn có thể nhập tên lỗi vào ô trên để tra cứu.", "You can also type the error name above.")
 }
 } else if ble.inverterErrorMode {
 if let inv = ble.detectedInverterError {
 inverterErrorContentView(inv)
 } else {
-Text(tr("Bạn có thể nhập tên lỗi vào ô trên để tra cứu (ví dụ: 1.CMD OFF ERR).", "You can also type the error name above (e.g. 1.CMD OFF ERR)."))
-.font(.system(size: 10.5 * textScale))
-.foregroundColor(.gray)
+errorHintText("Bạn có thể nhập tên lỗi vào ô trên để tra cứu (ví dụ: 1.CMD OFF ERR).", "You can also type the error name above (e.g. 1.CMD OFF ERR).")
 }
 } else if let err = shownError {
 errorDetailContentView(err)
 } else {
-Text(tr("Bạn có thể nhập mã số (1–" + String(maxErrorCode) + ") hoặc tên ER_... vào ô trên để tra cứu nhanh.", "Enter a code number (1–" + String(maxErrorCode) + ") or an ER_... name above to look it up quickly."))
+errorHintText("Bạn có thể nhập mã số (1–" + String(maxErrorCode) + ") hoặc tên ER_... vào ô trên để tra cứu nhanh.", "Enter a code number (1–" + String(maxErrorCode) + ") or an ER_... name above to look it up quickly.")
+}
+}
+// Gợi ý khi chưa có lỗi. Nếu người dùng đã gõ mà không khớp thì báo "không tìm thấy"
+// thay vì để màn hình trông như chưa tra cứu.
+@ViewBuilder
+private func errorHintText(_ vi: String, _ en: String) -> some View {
+let query = ble.manualErrorSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+if query.isEmpty {
+Text(tr(vi, en))
 .font(.system(size: 10.5 * textScale))
 .foregroundColor(.gray)
+} else {
+Text(tr("Không tìm thấy lỗi nào khớp với \"" + query + "\".", "No error matches \"" + query + "\"."))
+.font(.system(size: 10.5 * textScale, weight: .semibold))
+.foregroundColor(.orange)
 }
 }
 @ViewBuilder
@@ -1132,7 +1143,7 @@ private var devicePickerSheet: some View {
 private func applyBoardSelection(_ board: SelectedBoardType) {
     showGPIO = false
     showError = false
-    showCTC = false
+    ble.ctcFaultMode = false
     ctcOperation = nil
     selectedSignal = nil
 }
