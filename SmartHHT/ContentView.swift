@@ -1056,6 +1056,9 @@ onPressUp: { ble.touchUpHHTKey(HyundaiHHTProtocol.keyENT) }
 }
 .padding(.horizontal, 12)
 .padding(.bottom, 10)
+.onDisappear {
+    ble.releaseAllKeys()
+}
 }
 // Hiển thị nút chọn Board ngay bên dưới thiết bị để tránh lỗi kẹt giao diện SwiftUI
 private var devicePickerSheet: some View {

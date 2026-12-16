@@ -61,10 +61,55 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         }
     }
 
-    // Tự động dò mã S001-S999 chỉ khi kết nối chế độ ETC
+    // Tự động dò mã thông số S001-S999 khi kết nối cả 2 board WBVF và GSP
     @Published var detectedGroupParam: GroupParamMatch? = nil
     private var pendingGroupParam: GroupParamMatch?
     private var groupParamWork: DispatchWorkItem?
+
+    // Chế độ phím Car Top: tự động bật khi LCD hiện CARTOP CONTROLLER / DOOR OPERATOR / CTW3S
+    @Published private(set) var carTopMode: Bool = false
+    private var carTopModeFlag = false
+    private var autoCarTopDetected = false
+    private var manualCarTopOverride = false
+    private var carTopKeyQueue: [UInt8] = []
+    private var carTopPendingNulsRemaining = 0
+    private let carTopMaxQueueSize = 8
+    private let carTopMinNulGap = 2 // tối thiểu 1-2 NUL ngắt sau mỗi phím
+
+    func setManualCarTopMode(_ enabled: Bool) {
+        updateUI { self.carTopMode = enabled }
+        bleQueue.async {
+            self.manualCarTopOverride = enabled
+            self.carTopModeFlag = enabled || self.autoCarTopDetected
+            if !self.carTopModeFlag {
+                self.carTopKeyQueue.removeAll()
+                self.carTopPendingNulsRemaining = 0
+            }
+        }
+    }
+
+    private func syncCarTopModeFromLCD(lines: [String]) {
+        let combined = lines.joined(separator: " ").uppercased()
+        let isCarTopScreen = combined.contains("CARTOP CONTROLLER")
+            || combined.contains("DOOR OPERATOR")
+            || combined.contains("CTW3S")
+
+        guard isCarTopScreen != autoCarTopDetected else { return }
+        autoCarTopDetected = isCarTopScreen
+
+        let nextCarTop = manualCarTopOverride || isCarTopScreen
+        carTopModeFlag = nextCarTop
+        if !nextCarTop {
+            carTopKeyQueue.removeAll()
+            carTopPendingNulsRemaining = 0
+        }
+        recordNote(nextCarTop ? "CARTOP KEY MODE: ON" : "CARTOP KEY MODE: OFF")
+        updateUI {
+            if self.carTopMode != nextCarTop {
+                self.carTopMode = nextCarTop
+            }
+        }
+    }
 
     // Mô phỏng cửa thang: nil khi thang không ở chế độ auto
     @Published var liftSim: LiftSimState? = nil
@@ -83,7 +128,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var handshakeBuffer = Data()
     private var handshakeTimeoutWork: DispatchWorkItem?
     private var pcbTryStep = 0
-    private var handshakeGen = 0 
+    private var handshakeGen = 0
     private var txQueue: [Data] = []
     private var writeInFlight = false
     private var writeInFlightSince: Date = .distantPast
@@ -123,11 +168,16 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var lastKeyTx: Date = .distantPast
     private var keyDownTimestamp: Date = .distantPast
     private var activeBoard: SelectedBoardType = .wbvf
-    private var useTapKeys: Bool { activeBoard == .etc }
-    private var tapQueue: [UInt8] = []
     private var nulSinceKey = 99
-    private let tapMinNulGap = 2
-    private let tapHoldRepeatDelay: TimeInterval = 0.5
+    private let tapHoldRepeatDelay: TimeInterval = 0.20
+
+    // Chống bấm dồn / loạn cảm ứng (nhiễu nước, chạm loạn)
+    private var recentTouchTimestamps: [Date] = []
+    private var touchBurstCooldownUntil: Date = .distantPast
+    private let touchBurstWindow: TimeInterval = 0.40
+    private let touchBurstMaxEvents: Int = 6
+    private let touchBurstCooldownDuration: TimeInterval = 0.60
+
     // ===== Màn hình theo dõi byte gửi (TX) / nhận (RX byte < 0x20), bật trong menu cài đặt =====
     @Published private(set) var txMonitorEnabled = false
     @Published private(set) var txMonitorLines: [String] = []
@@ -186,7 +236,6 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private func recordRXPacket(_ data: Data, established: Bool) {
         guard txMonitorFlag, !txMonitorPausedFlag else { return }
         rxMonitorTotal += data.count
-        // Ghi TẤT CẢ gói RX (gồm byte vị trí >= 0x80) để đối chiếu màn hình LCD; chạm khung để dừng.
         let head = data.prefix(20).map { String(format: "%02X", $0) }.joined(separator: " ")
         let tail = data.count > 20 ? "…(" + String(data.count) + ")" : ""
         rxMonitorBuffer.append(txMonitorFormatter.string(from: Date()) + " RX " + head + tail)
@@ -228,15 +277,20 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         lcd.rows = [line1, line2, line3, line4].map { LCDRow(text: $0) }
     }
 
- func resetAllSpecs() {
+    func resetAllSpecs() {
         clearGroupParam()
         clearLiftSim()
         bleQueue.async {
-            // floorLabelMap và lastDirectionSeen chỉ được đụng tới trên bleQueue
             self.floorLabelMap.reset()
             self.lastDirectionSeen = .distantPast
+            self.autoCarTopDetected = false
+            self.manualCarTopOverride = false
+            self.carTopModeFlag = false
+            self.carTopKeyQueue.removeAll()
+            self.carTopPendingNulsRemaining = 0
         }
         updateUI {
+            self.carTopMode = false
             self.projectNo = "--"
             self.maxFloor = "--"
             self.elSpeed = "--"
@@ -264,11 +318,6 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         publishLCD([l1, l2, l3, l4])
     }
 
-    // Chống lắc cả dòng khi bo nhấp nháy ô ở cột 0 (ví dụ đang sửa số đầu của địa chỉ IP).
-    // formatLCDLine dịch cả dòng sang trái 1 ô khi cột 0 là khoảng trắng, nên mỗi nhịp nhấp nháy
-    // (số <-> khoảng trắng) làm dòng nhảy ngang. Nếu chỉ cột 0 đổi từ chữ/số sang khoảng trắng và
-    // cột 1..19 giữ nguyên thì coi là nhấp nháy: thay bằng khoảng trắng không ngắt dòng (U+00A0)
-    // để dòng không bị dịch. Chỉ dùng cho hiển thị; line1..line4 vẫn là dữ liệu gốc.
     private var lcdLastRaw: [[Character]] = Array(repeating: [], count: 4)
     private var lcdBlinkSticky: [Bool] = Array(repeating: false, count: 4)
 
@@ -297,7 +346,6 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         guard lines.count == 4 else { return }
         let shown = stabilizeCol0Blink(lines)
         let rows = shown.map { LCDRow(text: $0) }
-        // line1..line4 chỉ đọc/ghi trên bleQueue (publishLCD luôn chạy ở đó), dùng cho dò lỗi
         line1 = lines[0]
         line2 = lines[1]
         line3 = lines[2]
@@ -392,8 +440,8 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             self.readCharacteristic = nil
             self.txQueue.removeAll()
             self.writeInFlight = false
-            self.isStreaming = false            
-            self.activeBoard = board            
+            self.isStreaming = false
+            self.activeBoard = board
             self.connectedPeripheral = peripheral
             peripheral.delegate = self
 
@@ -422,7 +470,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         self.isStreaming = true
         self.handshakePhase = .idle
-        self.handshakeBuffer = Data()       
+        self.handshakeBuffer = Data()
         self.clearScreenBuffer()
         self.resetAllSpecs()
         self.setLCD(l1: "CONNECTED TO BOARD  ", l2: "AUTHENTICATING...   ", l3: "                    ", l4: "                    ")
@@ -438,12 +486,12 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             HyundaiHHTProtocol.rn4870Service,
             HyundaiHHTProtocol.nrfService
         ])
-        // Không thấy service / characteristic hợp lệ thì handshake không bao giờ bắt đầu
         armConnectionTimeout(5, reason: "No BLE service")
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         guard peripheral.identifier == self.connectedPeripheral?.identifier else { return }
+        self.releaseAllKeys()
         self.stopTimers()
         self.handshakePhase = .idle
         self.handshakeBuffer = Data()
@@ -455,10 +503,12 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         self.setLCD(l1: "DISCONNECTED!       ", l2: "CHECK BLE MODULE    ", l3: "                    ", l4: "                    ")
         updateUI {
             self.isConnected = false
+            self.carTopMode = false
             self.currentRSSI = 0
             self.statusText = "Offline"
         }
     }
+
     // MARK: - Kết nối thất bại / quá hạn
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         guard peripheral.identifier == connectedPeripheral?.identifier else { return }
@@ -497,68 +547,73 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         setLCD(l1: pad("CONNECT FAILED!"), l2: pad(reason.uppercased()), l3: pad(""), l4: pad(""))
         updateUI {
             self.isConnected = false
+            self.carTopMode = false
             self.currentRSSI = 0
             self.statusText = reason
         }
     }
 
-func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
-let val = RSSI.intValue
-if error == nil && val != 127 {
-updateUI {
-self.currentRSSI = val
-}
-}
-}
-func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-if error != nil {
-failConnection("Service error")
-return
-}
-guard let services = peripheral.services, !services.isEmpty else {
-failConnection("No BLE service")
-return
-}
-for service in services {
-if service.uuid == HyundaiHHTProtocol.hm10Service {
-peripheral.discoverCharacteristics([HyundaiHHTProtocol.hm10Char], for: service)
-} else if service.uuid == HyundaiHHTProtocol.bt24AltService {
-peripheral.discoverCharacteristics([HyundaiHHTProtocol.bt24AltReadChar, HyundaiHHTProtocol.bt24AltWriteChar], for: service)
-} else if service.uuid == HyundaiHHTProtocol.rn4870Service {
-peripheral.discoverCharacteristics([HyundaiHHTProtocol.rn4870Char], for: service)
-} else if service.uuid == HyundaiHHTProtocol.nrfService {
-peripheral.discoverCharacteristics([HyundaiHHTProtocol.nrfWriteChar, HyundaiHHTProtocol.nrfReadChar], for: service)
-}
-}
-}
-func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-if error != nil {
-failConnection("Characteristic error")
-return
-}
-guard let characteristics = service.characteristics else { return }
-for char in characteristics {
-if char.uuid == HyundaiHHTProtocol.hm10Char || char.uuid == HyundaiHHTProtocol.rn4870Char {
-self.writeCharacteristic = char
-self.readCharacteristic = char
-peripheral.setNotifyValue(true, for: char)
-} else if char.uuid == HyundaiHHTProtocol.bt24AltWriteChar || char.uuid == HyundaiHHTProtocol.nrfWriteChar {
-self.writeCharacteristic = char
-} else if char.uuid == HyundaiHHTProtocol.bt24AltReadChar || char.uuid == HyundaiHHTProtocol.nrfReadChar {
-self.readCharacteristic = char
-peripheral.setNotifyValue(true, for: char)
-}
-}
-}
-func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
-    guard characteristic.uuid == self.readCharacteristic?.uuid else { return }
-    if (characteristic.isNotifying || error != nil),
-       self.writeCharacteristic != nil,
-       self.handshakePhase == .idle {
-        self.startHyundaiHandshake()
+    func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        let val = RSSI.intValue
+        if error == nil && val != 127 {
+            updateUI {
+                self.currentRSSI = val
+            }
+        }
     }
-}
-// MARK: - Quy trình bắt tay chuẩn Android (Gộp tự động WBVF -> WBVF2)
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        if error != nil {
+            failConnection("Service error")
+            return
+        }
+        guard let services = peripheral.services, !services.isEmpty else {
+            failConnection("No BLE service")
+            return
+        }
+        for service in services {
+            if service.uuid == HyundaiHHTProtocol.hm10Service {
+                peripheral.discoverCharacteristics([HyundaiHHTProtocol.hm10Char], for: service)
+            } else if service.uuid == HyundaiHHTProtocol.bt24AltService {
+                peripheral.discoverCharacteristics([HyundaiHHTProtocol.bt24AltReadChar, HyundaiHHTProtocol.bt24AltWriteChar], for: service)
+            } else if service.uuid == HyundaiHHTProtocol.rn4870Service {
+                peripheral.discoverCharacteristics([HyundaiHHTProtocol.rn4870Char], for: service)
+            } else if service.uuid == HyundaiHHTProtocol.nrfService {
+                peripheral.discoverCharacteristics([HyundaiHHTProtocol.nrfWriteChar, HyundaiHHTProtocol.nrfReadChar], for: service)
+            }
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        if error != nil {
+            failConnection("Characteristic error")
+            return
+        }
+        guard let characteristics = service.characteristics else { return }
+        for char in characteristics {
+            if char.uuid == HyundaiHHTProtocol.hm10Char || char.uuid == HyundaiHHTProtocol.rn4870Char {
+                self.writeCharacteristic = char
+                self.readCharacteristic = char
+                peripheral.setNotifyValue(true, for: char)
+            } else if char.uuid == HyundaiHHTProtocol.bt24AltWriteChar || char.uuid == HyundaiHHTProtocol.nrfWriteChar {
+                self.writeCharacteristic = char
+            } else if char.uuid == HyundaiHHTProtocol.bt24AltReadChar || char.uuid == HyundaiHHTProtocol.nrfReadChar {
+                self.readCharacteristic = char
+                peripheral.setNotifyValue(true, for: char)
+            }
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        guard characteristic.uuid == self.readCharacteristic?.uuid else { return }
+        if (characteristic.isNotifying || error != nil),
+           self.writeCharacteristic != nil,
+           self.handshakePhase == .idle {
+            self.startHyundaiHandshake()
+        }
+    }
+
+    // MARK: - Quy trình bắt tay chuẩn Android (Gộp tự động WBVF -> WBVF2)
     private func startHyundaiHandshake() {
         guard isStreaming, writeCharacteristic != nil, handshakePhase == .idle else { return }
         connectionTimeoutWork?.cancel()
@@ -576,7 +631,7 @@ func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor charac
         let gen = handshakeGen
         handshakePhase = .waitingSessionVerify
         handshakeBuffer = Data()
-        recordNote(useTapKeys ? "HANDSHAKE ETC (1 lần)" : "HANDSHAKE chuẩn (1 lần)")
+        recordNote("HANDSHAKE chuẩn (1 lần)")
         
         // Gửi 8-byte thử thách đúng 1 lần theo luồng chuẩn Android
         enqueuePacket(HyundaiHHTProtocol.makeSession())
@@ -589,8 +644,7 @@ func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor charac
             self.finishHandshakeAndStartLoop()
         }
         handshakeTimeoutWork = timeoutWork
-        let waitTimeout: TimeInterval = useTapKeys ? 0.45 : 0.85
-        bleQueue.asyncAfter(deadline: .now() + waitTimeout, execute: timeoutWork)
+        bleQueue.asyncAfter(deadline: .now() + 0.85, execute: timeoutWork)
     }
 
     private func handleHandshakeRX(_ data: Data) {
@@ -599,8 +653,7 @@ func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor charac
             if HyundaiHHTProtocol.verifySession(handshakeBuffer) {
                 handshakeTimeoutWork?.cancel()
                 handshakeBuffer = Data()
-                enqueuePacket(Data([0x4F, 0x4B]))             
-                // Chế độ ETC bỏ qua gói 22-byte, vào thẳng vòng lặp chính
+                enqueuePacket(Data([0x4F, 0x4B]))
                 if activeBoard.pcbCodeIndices.isEmpty {
                     finishHandshakeAndStartLoop()
                     return
@@ -642,10 +695,12 @@ func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor charac
             }
         }
     }
+
     private func sendSelectedPcbInfo() {
         pcbTryStep = 0
         sendNextPcbAttempt()
     }
+
     private func sendNextPcbAttempt() {
         guard handshakePhase == .waitingPcbInfo else { return }
         let indices = activeBoard.pcbCodeIndices
@@ -669,80 +724,77 @@ func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor charac
         let waitTime: TimeInterval = (pcbTryStep + 1 < indices.count) ? 0.85 : 1.0
         bleQueue.asyncAfter(deadline: .now() + waitTime, execute: work)
     }
+
     private func finishHandshakeAndStartLoop() {
         handshakeTimeoutWork?.cancel()
         handshakeTimeoutWork = nil
         handshakeBuffer = Data()
         handshakePhase = .established
-        tapQueue.removeAll()
         nulSinceKey = 99
         setLCD(l1: handshakeNoEcho ? "NO REPLY FROM BOARD " : "CONNECTED TO BOARD  ", l2: "WAITING LCD DATA... ", l3: "                    ", l4: "                    ")
         enqueueWrite(HyundaiHHTProtocol.keyNUL)
         startHeartbeat()
     }
-func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-    guard let data = characteristic.value, !data.isEmpty else { return }
-    self.recordRXPacket(data, established: self.handshakePhase == .established)
-    if self.handshakePhase != .established {
-        self.handleHandshakeRX(data)
-        return
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard let data = characteristic.value, !data.isEmpty else { return }
+        self.recordRXPacket(data, established: self.handshakePhase == .established)
+        if self.handshakePhase != .established {
+            self.handleHandshakeRX(data)
+            return
+        }
+        self.parseHyundaiStream(data)
     }
-    self.parseHyundaiStream(data)
-}
-func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
-self.writeInFlight = false
-self.pumpWrites()
-}
-private func parseHyundaiStream(_ data: Data) {
-var isUpdated = false
-for byte in data {
-recordRXLow(byte)
-if (byte & 0x80) == 0x80 {
-let posValue = byte & 0x7F
-if let tableIndex = HyundaiHHTProtocol.positionTable.firstIndex(of: posValue) {
-caretY = tableIndex / HyundaiHHTProtocol.lcdCols
-caretX = tableIndex % HyundaiHHTProtocol.lcdCols
-} else {
-// Byte vị trí sai (nhiễu): bỏ các ký tự theo sau cho tới byte vị trí hợp lệ kế tiếp,
-// thay vì ghi tiếp vào vị trí cũ làm lệch dòng
-caretY = HyundaiHHTProtocol.lcdRows
-}
-} else {
-if caretY < HyundaiHHTProtocol.lcdRows && caretX < HyundaiHHTProtocol.lcdCols {
-if caretY == 0 {
-rawByteRow0.setItem(at: caretX, value: byte)
-}
-let char = HyundaiHHTProtocol.decodeHHTByte(byte)
-if var row = screenBuffer.item(at: caretY), row.item(at: caretX) != char {
-row.setItem(at: caretX, value: char)
-screenBuffer.setItem(at: caretY, value: row)
-isUpdated = true
-}
-caretX += 1
-}
-}
-}
-if isUpdated {
-if activeBoard == .etc {
-flushLCD()
-} else {
-scheduleLCDFlush()
-}
-}
-}
-private func scheduleLCDFlush() {
-guard !flushScheduled else { return }
-flushScheduled = true
-bleQueue.asyncAfter(deadline: .now() + lcdFlushInterval) { [weak self] in
-guard let self = self else { return }
-self.flushScheduled = false
-guard self.isStreaming, self.handshakePhase == .established else { return }
-self.flushLCD()
-}
-}
+
+    func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        self.writeInFlight = false
+        self.pumpWrites()
+    }
+
+    private func parseHyundaiStream(_ data: Data) {
+        var isUpdated = false
+        for byte in data {
+            recordRXLow(byte)
+            if (byte & 0x80) == 0x80 {
+                let posValue = byte & 0x7F
+                if let tableIndex = HyundaiHHTProtocol.positionTable.firstIndex(of: posValue) {
+                    caretY = tableIndex / HyundaiHHTProtocol.lcdCols
+                    caretX = tableIndex % HyundaiHHTProtocol.lcdCols
+                } else {
+                    caretY = HyundaiHHTProtocol.lcdRows
+                }
+            } else {
+                if caretY < HyundaiHHTProtocol.lcdRows && caretX < HyundaiHHTProtocol.lcdCols {
+                    if caretY == 0 {
+                        rawByteRow0.setItem(at: caretX, value: byte)
+                    }
+                    let char = HyundaiHHTProtocol.decodeHHTByte(byte)
+                    if var row = screenBuffer.item(at: caretY), row.item(at: caretX) != char {
+                        row.setItem(at: caretX, value: char)
+                        screenBuffer.setItem(at: caretY, value: row)
+                        isUpdated = true
+                    }
+                    caretX += 1
+                }
+            }
+        }
+        if isUpdated {
+            scheduleLCDFlush()
+        }
+    }
+
+    private func scheduleLCDFlush() {
+        guard !flushScheduled else { return }
+        flushScheduled = true
+        bleQueue.asyncAfter(deadline: .now() + lcdFlushInterval) { [weak self] in
+            guard let self = self else { return }
+            self.flushScheduled = false
+            guard self.isStreaming, self.handshakePhase == .established else { return }
+            self.flushLCD()
+        }
+    }
+
     // MARK: - Ngữ cảnh dò lỗi (an toàn luồng)
-    // Các cờ chế độ là @Published nên chỉ main được ghi. Việc dò lỗi chạy trên bleQueue,
-    // nên nó đọc bản sao này (chỉ bleQueue được đụng tới), cập nhật qua syncScanContext().
     private struct ErrorScanContext {
         var ctcFault = false
         var inverter = false
@@ -751,9 +803,8 @@ self.flushLCD()
         var gen = 0
     }
     private var scanContext = ErrorScanContext()   // chỉ bleQueue
-    private var uiScanGen = 0                      // chỉ main; tăng mỗi lần đổi chế độ để bỏ kết quả dò cũ
+    private var uiScanGen = 0                      // chỉ main
 
-    // Gọi trên main (từ didSet của các cờ chế độ và cabinetType)
     private func syncScanContext() {
         uiScanGen += 1
         let ctx = ErrorScanContext(ctcFault: ctcFaultMode, inverter: inverterErrorMode,
@@ -761,167 +812,163 @@ self.flushLCD()
         bleQueue.async { self.scanContext = ctx }
     }
 
-    // Gọi từ bất kỳ luồng nào: việc dò thật sự luôn chạy trên bleQueue
     func scanErrorsFromLCD() {
         bleQueue.async { self.runErrorScan(l2: nil, l3: nil, l4: nil) }
     }
 
-private func flushLCD() {
-    let l1 = String(screenBuffer.item(at: 0) ?? [])
-    let l2 = String(screenBuffer.item(at: 1) ?? [])
-    let l3 = String(screenBuffer.item(at: 2) ?? [])
-    let l4 = String(screenBuffer.item(at: 3) ?? [])
-    if activeBoard != .etc {
+    private func flushLCD() {
+        let l1 = String(screenBuffer.item(at: 0) ?? [])
+        let l2 = String(screenBuffer.item(at: 1) ?? [])
+        let l3 = String(screenBuffer.item(at: 2) ?? [])
+        let l4 = String(screenBuffer.item(at: 3) ?? [])
+
+        syncCarTopModeFromLCD(lines: [l1, l2, l3, l4])
         syncDoorZoneFromLCD(row0Bytes: rawByteRow0, line1: l1)
         extractElevatorSpecs(line3: l3, line4: l4)
         updateLiftSim(lines: [l1, l2, l3, l4])
+        runErrorScan(l2: l2, l3: l3, l4: l4)
+        autoClearFixedError(line1: l1, rows: [l2, l3, l4])
+        scanGroupParam(l2: l2, l3: l3, l4: l4)
+        publishLCD([l1, l2, l3, l4])
     }
-    runErrorScan(l2: l2, l3: l3, l4: l4)
-    autoClearFixedError(line1: l1, rows: [l2, l3, l4])
-    if activeBoard == .etc {
-        scanGroupParam(l2: l2, l3: l3, l4: l4)   // đã ở bleQueue, không nhảy sang main
+
+    private func runErrorScan(l2: String?, l3: String?, l4: String?) {
+        let ctx = scanContext
+        let scanToken = ctx.gen
+        let cabinet = ctx.cabinet
+        let row2 = l2 ?? line2
+        let row3 = l3 ?? line3
+        let row4 = l4 ?? line4
+        if ctx.ctcFault {
+            if let ctc = CTCErrorDatabase.match(lines: [row3], cabinet: cabinet) {
+                updateUI {
+                    guard self.ctcFaultMode, self.manualErrorSearch.isEmpty else { return }
+                    if self.detectedCTCErrorID != ctc.id { self.detectedCTCErrorID = ctc.id }
+                }
+            }
+            return
+        }
+        if GroupParamDatabase.isSubItemRow(row3) { return }
+        if ctx.inverter {
+            if let inv = InverterErrorDatabase.match(line3: row3, cabinet: cabinet) {
+                updateUI {
+                    guard self.inverterErrorMode, self.manualErrorSearch.isEmpty else { return }
+                    if self.detectedInverterError != inv { self.detectedInverterError = inv }
+                }
+            }
+            return
+        }
+        let db = ElevatorErrorDatabase.shared.errors(for: cabinet)
+        var found: [ElevatorErrorDetail] = []
+        func add(_ e: ElevatorErrorDetail) {
+            if !found.contains(where: { $0.id == e.id }) { found.append(e) }
+        }
+        let isHistoryScreen: Bool = {
+            let u3 = row3.uppercased()
+                .replacingOccurrences(of: "→", with: "")
+                .replacingOccurrences(of: "▲", with: "")
+                .replacingOccurrences(of: "▼", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            let u4 = row4.uppercased()
+            return u3.range(of: #"^\([0-9]+\)"#, options: .regularExpression) != nil
+                || u4.range(of: #"CODE:\s*[0-9]{1,3}"#, options: .regularExpression) != nil
+        }()
+        let useHistoryBranch = ctx.history && isHistoryScreen
+        var historyScreenComplete = false
+        if useHistoryBranch {
+            let u4 = row4.uppercased().trimmingCharacters(in: .whitespaces)
+            var historyCode: Int? = nil
+            if let codeRange = u4.range(of: #"CODE:\s*[0-9]{1,3}"#, options: .regularExpression) {
+                let digits = u4[codeRange].filter { $0.isNumber }
+                historyCode = Int(digits)
+            }
+            let cleanRow3Name = row3.uppercased()
+                .replacingOccurrences(of: "→", with: "")
+                .replacingOccurrences(of: "▲", with: "")
+                .replacingOccurrences(of: "▼", with: "")
+                .trimmingCharacters(in: .whitespaces)
+                .replacingOccurrences(of: #"^\([0-9]+\)"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespaces)
+            func norm(_ t: String) -> String {
+                t.uppercased().replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
+            }
+            let lcdName = norm(cleanRow3Name)
+            historyScreenComplete = lcdName.hasPrefix("ER") && historyCode != nil
+            func findByName(in list: [ElevatorErrorDetail]) -> ElevatorErrorDetail? {
+                guard !lcdName.isEmpty else { return nil }
+                let named = list.filter { !$0.isUpdating && norm($0.errorName) == lcdName }
+                if let num = historyCode, let exact = named.first(where: { $0.code == num }) { return exact }
+                if let first = named.first { return first }
+                guard lcdName.count >= 6 else { return nil }
+                let prefixed = list.filter { !$0.isUpdating && norm($0.errorName).hasPrefix(lcdName) }
+                if let num = historyCode, let exact = prefixed.first(where: { $0.code == num }) { return exact }
+                return prefixed.count == 1 ? prefixed[0] : nil
+            }
+            if let match = findByName(in: db) {
+                add(match)
+            } else if lcdName.hasPrefix("ER"), let num = historyCode {
+                add(ElevatorErrorDetail(id: cabinet.rawValue + "-LCD-" + lcdName + "-" + String(num),
+                                        code: num,
+                                        errorName: cleanRow3Name,
+                                        condition: "Đang cập nhật",
+                                        action: "Đang cập nhật",
+                                        checkPoints: "Đang cập nhật",
+                                        isUpdating: true))
+            } else if lcdName.isEmpty || !lcdName.hasPrefix("ER"), let num = historyCode,
+                      let match = db.first(where: { $0.code == num }) {
+                add(match)
+            }
+        } else {
+            for row in [row2, row3, row4] {
+                let upper = row.uppercased().trimmingCharacters(in: .whitespaces)
+                if upper.range(of: #"^\([0-9]+\)"#, options: .regularExpression) != nil { continue }
+                if let bRange = upper.range(of: #"\[\s*[0-9]{1,3}\s*\]"#, options: .regularExpression) {
+                    let digits = upper[bRange].filter { $0.isNumber }
+                    guard let num = Int(digits) else { continue }
+                    let namePart = String(upper[..<bRange.lowerBound])
+                        .replacingOccurrences(of: "→", with: "")
+                        .replacingOccurrences(of: "▲", with: "")
+                        .replacingOccurrences(of: "▼", with: "")
+                        .trimmingCharacters(in: .whitespaces)
+                    if !namePart.isEmpty {
+                        let fullLcdSignature = namePart + " [" + String(format: "%03d", num) + "]"
+                        let cleanLcdSig = fullLcdSignature.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
+                        if let match = db.first(where: {
+                            let dbSig = $0.errorName.uppercased() + " [" + String(format: "%03d", $0.code) + "]"
+                            let cleanDbSig = dbSig.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
+                            return cleanDbSig == cleanLcdSig
+                        }) {
+                            add(match)
+                            continue
+                        }
+                    }
+                    if let match = db.first(where: { $0.code == num }) {
+                        add(match)
+                    }
+                }
+            }
+        }
+        guard !found.isEmpty else {
+            if useHistoryBranch && historyScreenComplete {
+                updateUI {
+                    guard self.uiScanGen == scanToken,
+                          self.historyLine3Only,
+                          self.manualErrorSearch.isEmpty else { return }
+                    if self.detectedError != nil { self.detectedError = nil }
+                }
+            }
+            return
+        }
+        let candidates = found
+        let isHistoryMode = useHistoryBranch
+        updateUI {
+            guard self.uiScanGen == scanToken,
+                  self.manualErrorSearch.isEmpty else { return }
+            if !isHistoryMode, let current = self.detectedError, candidates.contains(where: { $0.id == current.id }) { return }
+            self.detectedError = candidates[0]
+        }
     }
-    publishLCD([l1, l2, l3, l4])
-}
-// Chỉ chạy trên bleQueue: đọc ngữ cảnh (scanContext) và line1..4, không đọc @Published
-private func runErrorScan(l2: String?, l3: String?, l4: String?) {
-let ctx = scanContext
-let scanToken = ctx.gen
-let cabinet = ctx.cabinet
-let row2 = l2 ?? line2
-let row3 = l3 ?? line3
-let row4 = l4 ?? line4
-// Dò lỗi CTC trước bộ lọc mục tủ nhóm, để dòng 3 dạng đánh số không bị bỏ qua
-if ctx.ctcFault {
-if let ctc = CTCErrorDatabase.match(lines: [row3], cabinet: cabinet) {
-updateUI {
-guard self.ctcFaultMode, self.manualErrorSearch.isEmpty else { return }
-if self.detectedCTCErrorID != ctc.id { self.detectedCTCErrorID = ctc.id }
-}
-}
-return
-}
-if GroupParamDatabase.isSubItemRow(row3) { return }
-if ctx.inverter {
-if let inv = InverterErrorDatabase.match(line3: row3, cabinet: cabinet) {
-updateUI {
-guard self.inverterErrorMode, self.manualErrorSearch.isEmpty else { return }
-if self.detectedInverterError != inv { self.detectedInverterError = inv }
-}
-}
-return
-}
-let db = ElevatorErrorDatabase.shared.errors(for: cabinet)
-var found: [ElevatorErrorDetail] = []
-func add(_ e: ElevatorErrorDetail) {
-if !found.contains(where: { $0.id == e.id }) { found.append(e) }
-}
-let isHistoryScreen: Bool = {
-let u3 = row3.uppercased()
-.replacingOccurrences(of: "→", with: "")
-.replacingOccurrences(of: "▲", with: "")
-.replacingOccurrences(of: "▼", with: "")
-.trimmingCharacters(in: .whitespaces)
-let u4 = row4.uppercased()
-return u3.range(of: #"^\([0-9]+\)"#, options: .regularExpression) != nil
-|| u4.range(of: #"CODE:\s*[0-9]{1,3}"#, options: .regularExpression) != nil
-}()
-let useHistoryBranch = ctx.history && isHistoryScreen
-var historyScreenComplete = false
-if useHistoryBranch {
-let u4 = row4.uppercased().trimmingCharacters(in: .whitespaces)
-var historyCode: Int? = nil
-if let codeRange = u4.range(of: #"CODE:\s*[0-9]{1,3}"#, options: .regularExpression) {
-let digits = u4[codeRange].filter { $0.isNumber }
-historyCode = Int(digits)
-}
-let cleanRow3Name = row3.uppercased()
-.replacingOccurrences(of: "→", with: "")
-.replacingOccurrences(of: "▲", with: "")
-.replacingOccurrences(of: "▼", with: "")
-.trimmingCharacters(in: .whitespaces)
-.replacingOccurrences(of: #"^\([0-9]+\)"#, with: "", options: .regularExpression)
-.trimmingCharacters(in: .whitespaces)
-func norm(_ t: String) -> String {
-    t.uppercased().replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
-}
-let lcdName = norm(cleanRow3Name)
-historyScreenComplete = lcdName.hasPrefix("ER") && historyCode != nil
-func findByName(in list: [ElevatorErrorDetail]) -> ElevatorErrorDetail? {
-guard !lcdName.isEmpty else { return nil }
-let named = list.filter { !$0.isUpdating && norm($0.errorName) == lcdName }
-if let num = historyCode, let exact = named.first(where: { $0.code == num }) { return exact }
-if let first = named.first { return first }
-guard lcdName.count >= 6 else { return nil }
-let prefixed = list.filter { !$0.isUpdating && norm($0.errorName).hasPrefix(lcdName) }
-if let num = historyCode, let exact = prefixed.first(where: { $0.code == num }) { return exact }
-return prefixed.count == 1 ? prefixed[0] : nil
-}
-if let match = findByName(in: db) {
-add(match)
-} else if lcdName.hasPrefix("ER"), let num = historyCode {
-add(ElevatorErrorDetail(id: cabinet.rawValue + "-LCD-" + lcdName + "-" + String(num),
-code: num,
-errorName: cleanRow3Name,
-condition: "Đang cập nhật",
-action: "Đang cập nhật",
-checkPoints: "Đang cập nhật",
-isUpdating: true))
-} else if lcdName.isEmpty || !lcdName.hasPrefix("ER"), let num = historyCode,
-let match = db.first(where: { $0.code == num }) {
-add(match)
-}
-} else {
-for row in [row2, row3, row4] {
-let upper = row.uppercased().trimmingCharacters(in: .whitespaces)
-if upper.range(of: #"^\([0-9]+\)"#, options: .regularExpression) != nil { continue }
-if let bRange = upper.range(of: #"\[\s*[0-9]{1,3}\s*\]"#, options: .regularExpression) {
-let digits = upper[bRange].filter { $0.isNumber }
-guard let num = Int(digits) else { continue }
-let namePart = String(upper[..<bRange.lowerBound])
-.replacingOccurrences(of: "→", with: "")
-.replacingOccurrences(of: "▲", with: "")
-.replacingOccurrences(of: "▼", with: "")
-.trimmingCharacters(in: .whitespaces)
-if !namePart.isEmpty {
-let fullLcdSignature = namePart + " [" + String(format: "%03d", num) + "]"
-let cleanLcdSig = fullLcdSignature.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
-if let match = db.first(where: {
-let dbSig = $0.errorName.uppercased() + " [" + String(format: "%03d", $0.code) + "]"
-let cleanDbSig = dbSig.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
-return cleanDbSig == cleanLcdSig
-}) {
-add(match)
-continue
-}
-}
-if let match = db.first(where: { $0.code == num }) {
-add(match)
-}
-}
-}
-}
-guard !found.isEmpty else {
-if useHistoryBranch && historyScreenComplete {
-updateUI {
-guard self.uiScanGen == scanToken,
-      self.historyLine3Only,
-      self.manualErrorSearch.isEmpty else { return }
-if self.detectedError != nil { self.detectedError = nil }
-}
-}
-return
-}
-let candidates = found
-let isHistoryMode = useHistoryBranch
-updateUI {
-    // Đang tra cứu thủ công thì kết quả dò từ LCD không được ghi đè
-    guard self.uiScanGen == scanToken,
-          self.manualErrorSearch.isEmpty else { return }
-    if !isHistoryMode, let current = self.detectedError, candidates.contains(where: { $0.id == current.id }) { return }
-    self.detectedError = candidates[0]
-}
-}
+
     private func autoClearFixedError(line1: String, rows: [String]) {
         let isStatusScreen = line1.range(of: #"[0-9]{2}:[0-9]{2}:[0-9]{2}"#, options: .regularExpression) != nil
         let errorPattern = #"(^|[^A-Z])ER_|\[\s*[0-9]{1,3}\s*\]"#
@@ -951,6 +998,7 @@ updateUI {
         clearErrorWork = work
         bleQueue.asyncAfter(deadline: .now() + 3, execute: work)
     }
+
     func clearLiftSim() {
         bleQueue.async {
             self.hideLiftSimWork?.cancel()
@@ -960,8 +1008,8 @@ updateUI {
             }
         }
     }
+
     private func updateLiftSim(lines: [String]) {
-        guard activeBoard != .etc else { return }
         let reading = LiftStatusReader.read(lines: lines)
         var shownFloor: String? = reading.floor
         if let idx = reading.floorIndex {
@@ -970,7 +1018,7 @@ updateUI {
             } else {
                 shownFloor = floorLabelMap.label(for: idx)
             }
-        }        
+        }
         if reading.isAuto {
             hideLiftSimWork?.cancel()
             hideLiftSimWork = nil
@@ -1040,14 +1088,19 @@ updateUI {
             }
         }
     }
+
     private func scanGroupParam(l2: String, l3: String, l4: String) {
-        guard activeBoard == .etc else { return }
+        // Tự động dò mã S001-S999 trên cả 2 chế độ board WBVF và GSP
+        guard isStreaming, handshakePhase == .established,
+              activeBoard == .wbvf || activeBoard == .gsp else { return }
         let found = GroupParamDatabase.match(line2: l2, line3: l3, line4: l4)
         guard found != pendingGroupParam else { return }
         pendingGroupParam = found
         groupParamWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self = self, self.activeBoard == .etc else { return }
+            guard let self = self else { return }
+            self.groupParamWork = nil
+            guard self.isStreaming, self.handshakePhase == .established else { return }
             self.updateUI {
                 if self.detectedGroupParam != found {
                     self.detectedGroupParam = found
@@ -1057,189 +1110,223 @@ updateUI {
         groupParamWork = work
         bleQueue.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
-func reEvaluateCurrentError() {
-if !manualErrorSearch.isEmpty {
-detectedError = nil
-searchErrorManual(manualErrorSearch)
-} else if historyLine3Only {
-detectedError = nil
-scanErrorsFromLCD()
-} else if let code = detectedError?.code {
-let db = ElevatorErrorDatabase.shared.errors(for: cabinetType)
-detectedError = db.first(where: { $0.code == code })
-} else {
-scanErrorsFromLCD()
-}
-}
-func searchErrorManual(_ query: String) {
-let q = query.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-if ctcFaultMode {
-if q.isEmpty {
-detectedCTCErrorID = nil   // bỏ kết quả tra cứu cũ rồi dò lại từ LCD
-scanErrorsFromLCD()
-} else {
-detectedCTCErrorID = CTCErrorDatabase.search(q, cabinet: cabinetType)?.id   // không khớp thì xóa kết quả cũ
-}
-return
-}
-if inverterErrorMode {
-if q.isEmpty {
-detectedInverterError = nil
-scanErrorsFromLCD()
-} else {
-detectedInverterError = InverterErrorDatabase.search(q, cabinet: cabinetType)
-}
-return
-}
-let db = ElevatorErrorDatabase.shared.errors(for: cabinetType)
-guard !q.isEmpty else {
-detectedError = nil
-scanErrorsFromLCD()
-return
-}
-if let num = Int(q), let match = db.first(where: { $0.code == num }) {
-detectedError = match
-return
-}
-let cleanQ = q.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
-if let match = db.first(where: {
-    !$0.isUpdating &&
-    $0.errorName.uppercased().replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "").contains(cleanQ)
-}) {
-detectedError = match
-} else {
-detectedError = nil   // gõ mã sai thì không giữ lại lỗi trước đó
-}
-}
-private func syncDoorZoneFromLCD(row0Bytes: [UInt8], line1: String) {
-let prefixBytes = row0Bytes.prefix(3)
-var flagByte = prefixBytes.first(where: { $0 >= 3 && $0 <= 7 })
-let hasStatusText = line1.contains(":") || line1.contains("_Drive")
-// Byte 45 = chỉ thanh giữa (chỉ DZ), byte 95 = chỉ thanh dưới (chỉ DL) — bo gửi mã chữ '-' và '_' cho 2 trạng thái này
-if flagByte == nil && hasStatusText {
-    flagByte = prefixBytes.first(where: { $0 == 45 || $0 == 95 })
-}
-let isStatusHeader = hasStatusText || flagByte != nil
-guard isStatusHeader else { return }
-var ul = "0"
-var dz = "0"
-var dl = "0"
-if let b = flagByte {
-switch b {
-case 7:
-ul = "1"; dz = "1"; dl = "1"
-case 6:
-ul = "1"; dz = "1"; dl = "0"
-case 5:
-ul = "1"; dz = "0"; dl = "1"
-case 4:
-ul = "1"; dz = "0"; dl = "0"
-case 3:
-ul = "0"; dz = "1"; dl = "1"
-case 45:
-ul = "0"; dz = "1"; dl = "0"
-case 95:
-ul = "0"; dz = "0"; dl = "1"
-default:
-break
-}
-}
-updateUI {
-if self.cabinetType == .wb {
-var row3 = self.inputBits["INPUT_3"] ?? Array(repeating: "-", count: 8)
-row3.setItem(at: 0, value: dz)
-row3.setItem(at: 1, value: dl)
-row3.setItem(at: 2, value: ul)
-if self.inputBits["INPUT_3"] != row3 {
-self.inputBits["INPUT_3"] = row3
-}
-} else {
-var row4 = self.inputBits["INPUT_4"] ?? Array(repeating: "-", count: 8)
-row4.setItem(at: 3, value: dl)
-row4.setItem(at: 4, value: ul)
-row4.setItem(at: 5, value: dz)
-row4.setItem(at: 6, value: dz)
-if self.inputBits["INPUT_4"] != row4 {
-self.inputBits["INPUT_4"] = row4
-}
-}
-}
-}
-private func extractElevatorSpecs(line3: String, line4: String) {
-let title = line3.uppercased()
-let row4Trimmed = line4.trimmingCharacters(in: .whitespacesAndNewlines)
-let row4Upper = row4Trimmed.uppercased()
-let row4Lower = row4Trimmed.lowercased()
-if row4Upper.hasPrefix("INPUT_") {
-for i in 1...8 {
-let targetKey = "INPUT_" + String(i)
-if row4Upper.hasPrefix(targetKey) {
-let remainder = row4Upper.dropFirst(targetKey.count)
-let bits = remainder.filter { $0 == "0" || $0 == "1" }.map { String($0) }
-if bits.count == 8 {
-updateUI {
-if self.inputBits[targetKey] != bits {
-self.inputBits[targetKey] = bits
-}
-}
-return
-}
-}
-}
-}
-let cleanValue = row4Trimmed
-.replacingOccurrences(of: "*", with: "")
-.trimmingCharacters(in: .whitespacesAndNewlines)
-guard !cleanValue.isEmpty else { return }
-if title.contains("MAX") && title.contains("FLOOR") && row4Lower.contains("flr") {
-updateUI {
-if self.maxFloor == "--" {
-self.maxFloor = cleanValue
-}
-}
-return
-}
-if title.contains("E/L SPEED") && row4Lower.contains("m/m") {
-updateUI {
-if self.elSpeed == "--" {
-self.elSpeed = cleanValue
-}
-}
-}
-}
-private func clearScreenBuffer() {
-screenBuffer = Array(
-repeating: Array(repeating: Character(" "), count: HyundaiHHTProtocol.lcdCols),
-count: HyundaiHHTProtocol.lcdRows
-)
-rawByteRow0 = Array(repeating: 0x20, count: HyundaiHHTProtocol.lcdCols)
-caretX = 0
-caretY = 0
-}
-    // MARK: - Điều khiển phím (Chuẩn Android: .withoutResponse + chống nuốt phím + Tap cho ETC)
+
+    func reEvaluateCurrentError() {
+        if !manualErrorSearch.isEmpty {
+            detectedError = nil
+            searchErrorManual(manualErrorSearch)
+        } else if historyLine3Only {
+            detectedError = nil
+            scanErrorsFromLCD()
+        } else if let code = detectedError?.code {
+            let db = ElevatorErrorDatabase.shared.errors(for: cabinetType)
+            detectedError = db.first(where: { $0.code == code })
+        } else {
+            scanErrorsFromLCD()
+        }
+    }
+
+    func searchErrorManual(_ query: String) {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if ctcFaultMode {
+            if q.isEmpty {
+                detectedCTCErrorID = nil
+                scanErrorsFromLCD()
+            } else {
+                detectedCTCErrorID = CTCErrorDatabase.search(q, cabinet: cabinetType)?.id
+            }
+            return
+        }
+        if inverterErrorMode {
+            if q.isEmpty {
+                detectedInverterError = nil
+                scanErrorsFromLCD()
+            } else {
+                detectedInverterError = InverterErrorDatabase.search(q, cabinet: cabinetType)
+            }
+            return
+        }
+        let db = ElevatorErrorDatabase.shared.errors(for: cabinetType)
+        guard !q.isEmpty else {
+            detectedError = nil
+            scanErrorsFromLCD()
+            return
+        }
+        if let num = Int(q), let match = db.first(where: { $0.code == num }) {
+            detectedError = match
+            return
+        }
+        let cleanQ = q.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
+        if let match = db.first(where: {
+            !$0.isUpdating &&
+            $0.errorName.uppercased().replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "").contains(cleanQ)
+        }) {
+            detectedError = match
+        } else {
+            detectedError = nil
+        }
+    }
+
+    private func syncDoorZoneFromLCD(row0Bytes: [UInt8], line1: String) {
+        let prefixBytes = row0Bytes.prefix(3)
+        var flagByte = prefixBytes.first(where: { $0 >= 3 && $0 <= 7 })
+        let hasStatusText = line1.contains(":") || line1.contains("_Drive")
+        if flagByte == nil && hasStatusText {
+            flagByte = prefixBytes.first(where: { $0 == 45 || $0 == 95 })
+        }
+        let isStatusHeader = hasStatusText || flagByte != nil
+        guard isStatusHeader else { return }
+        var ul = "0"
+        var dz = "0"
+        var dl = "0"
+        if let b = flagByte {
+            switch b {
+            case 7:
+                ul = "1"; dz = "1"; dl = "1"
+            case 6:
+                ul = "1"; dz = "1"; dl = "0"
+            case 5:
+                ul = "1"; dz = "0"; dl = "1"
+            case 4:
+                ul = "1"; dz = "0"; dl = "0"
+            case 3:
+                ul = "0"; dz = "1"; dl = "1"
+            case 45:
+                ul = "0"; dz = "1"; dl = "0"
+            case 95:
+                ul = "0"; dz = "0"; dl = "1"
+            default:
+                break
+            }
+        }
+        updateUI {
+            if self.cabinetType == .wb {
+                var row3 = self.inputBits["INPUT_3"] ?? Array(repeating: "-", count: 8)
+                row3.setItem(at: 0, value: dz)
+                row3.setItem(at: 1, value: dl)
+                row3.setItem(at: 2, value: ul)
+                if self.inputBits["INPUT_3"] != row3 {
+                    self.inputBits["INPUT_3"] = row3
+                }
+            } else {
+                var row4 = self.inputBits["INPUT_4"] ?? Array(repeating: "-", count: 8)
+                row4.setItem(at: 3, value: dl)
+                row4.setItem(at: 4, value: ul)
+                row4.setItem(at: 5, value: dz)
+                row4.setItem(at: 6, value: dz)
+                if self.inputBits["INPUT_4"] != row4 {
+                    self.inputBits["INPUT_4"] = row4
+                }
+            }
+        }
+    }
+
+    private func extractElevatorSpecs(line3: String, line4: String) {
+        let title = line3.uppercased()
+        let row4Trimmed = line4.trimmingCharacters(in: .whitespacesAndNewlines)
+        let row4Upper = row4Trimmed.uppercased()
+        let row4Lower = row4Trimmed.lowercased()
+        if row4Upper.hasPrefix("INPUT_") {
+            for i in 1...8 {
+                let targetKey = "INPUT_" + String(i)
+                if row4Upper.hasPrefix(targetKey) {
+                    let remainder = row4Upper.dropFirst(targetKey.count)
+                    let bits = remainder.filter { $0 == "0" || $0 == "1" }.map { String($0) }
+                    if bits.count == 8 {
+                        updateUI {
+                            if self.inputBits[targetKey] != bits {
+                                self.inputBits[targetKey] = bits
+                            }
+                        }
+                        return
+                    }
+                }
+            }
+        }
+        let cleanValue = row4Trimmed
+            .replacingOccurrences(of: "*", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanValue.isEmpty else { return }
+        if title.contains("MAX") && title.contains("FLOOR") && row4Lower.contains("flr") {
+            updateUI {
+                if self.maxFloor == "--" {
+                    self.maxFloor = cleanValue
+                }
+            }
+            return
+        }
+        if title.contains("E/L SPEED") && row4Lower.contains("m/m") {
+            updateUI {
+                if self.elSpeed == "--" {
+                    self.elSpeed = cleanValue
+                }
+            }
+        }
+    }
+
+    private func clearScreenBuffer() {
+        screenBuffer = Array(
+            repeating: Array(repeating: Character(" "), count: HyundaiHHTProtocol.lcdCols),
+            count: HyundaiHHTProtocol.lcdRows
+        )
+        rawByteRow0 = Array(repeating: 0x20, count: HyundaiHHTProtocol.lcdCols)
+        caretX = 0
+        caretY = 0
+    }
+
+    // MARK: - Điều khiển phím (Ngưỡng 0.20s + Chế độ Car Top tự động 1 byte/100ms kèm 1-2 NUL)
+    private func registerTouchAndCheckBurst() -> Bool {
+        let now = Date()
+        if now < touchBurstCooldownUntil {
+            return true
+        }
+        recentTouchTimestamps.append(now)
+        recentTouchTimestamps.removeAll { now.timeIntervalSince($0) > touchBurstWindow }
+
+        if recentTouchTimestamps.count >= touchBurstMaxEvents {
+            recentTouchTimestamps.removeAll()
+            touchBurstCooldownUntil = now.addingTimeInterval(touchBurstCooldownDuration)
+            stopKey()
+            carTopKeyQueue.removeAll()
+            carTopPendingNulsRemaining = 0
+            txQueue.removeAll()
+            if handshakePhase == .established {
+                enqueueWrite(HyundaiHHTProtocol.keyNUL)
+            }
+            recordNote("TOUCH BURST GUARD: PAUSE 0.6s")
+            return true
+        }
+        return false
+    }
+
     func touchDownHHTKey(_ keyCode: UInt8) {
         hapticGenerator.impactOccurred()
         hapticGenerator.prepare()
         bleQueue.async {
             guard self.writeCharacteristic != nil, self.handshakePhase == .established else { return }
-            
-            // Nhánh ETC: bấm nháy Tap kèm NUL ngắt nhịp
-            if self.useTapKeys {
+            guard !self.registerTouchAndCheckBurst() else { return }
+
+            // Nhánh Car Top: 1 byte / 100ms, chạm đầu gửi ngay, các lần sau xếp hàng + ngắt 1-2 NUL
+            if self.carTopModeFlag {
                 self.isFingerDown = true
                 self.currentKey = keyCode
                 self.keyDownTimestamp = Date()
-                if self.tapQueue.count < 4 {
-                    self.tapQueue.append(keyCode)
-                }
-                if self.nulSinceKey >= self.tapMinNulGap, let nextKey = self.tapQueue.first {
-                    self.tapQueue.removeFirst()
-                    self.nulSinceKey = 0
-                    self.enqueueWrite(nextKey)
+
+                let canSendImmediately = self.carTopKeyQueue.isEmpty
+                    && self.carTopPendingNulsRemaining == 0
+                    && self.txQueue.isEmpty
+                    && !self.writeInFlight
+
+                if canSendImmediately {
+                    self.carTopPendingNulsRemaining = self.carTopMinNulGap
+                    self.sendKeyNow(keyCode)
+                } else if self.carTopKeyQueue.count < self.carTopMaxQueueSize {
+                    self.carTopKeyQueue.append(keyCode)
                 }
                 return
             }
-            
-            // Nhánh WBVF / GSP: giữ phím chuẩn + giữ lại 1 NUL chống nuốt phím khi bấm nhanh
+
+            // Nhánh WBVF / GSP chuẩn: giữ phím + giữ lại 1 NUL chống nuốt phím khi bấm nhanh
             if self.isFingerDown {
                 if self.currentKey == keyCode { return }
                 self.stopKey()
@@ -1258,14 +1345,14 @@ caretY = 0
 
     func touchUpHHTKey(_ keyCode: UInt8) {
         bleQueue.async {
-            if self.useTapKeys {
+            if self.carTopModeFlag {
                 if self.currentKey == keyCode {
                     self.isFingerDown = false
                     self.currentKey = HyundaiHHTProtocol.keyNUL
                 }
                 return
             }
-            
+
             guard self.isFingerDown, self.currentKey == keyCode else { return }
             self.stopKey()
             if self.handshakePhase == .established {
@@ -1311,49 +1398,42 @@ caretY = 0
     func releaseAllKeys() {
         bleQueue.async {
             self.stopKey()
-            self.tapQueue.removeAll()
+            self.carTopKeyQueue.removeAll()
+            self.carTopPendingNulsRemaining = 0
             self.txQueue.removeAll()
             if self.handshakePhase == .established {
                 self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
             }
         }
     }
-    private func sendKeyByte(_ key: UInt8) {
-        nulSinceKey = 0
-        enqueueWrite(key)
-    }
-    private func sendNulByte() {
-        if txQueue.count >= 2,
-           txQueue[txQueue.count - 1] == Data([HyundaiHHTProtocol.keyNUL]),
-           txQueue[txQueue.count - 2] == Data([HyundaiHHTProtocol.keyNUL]) {
+
+    private func carTopProtocolTick() {
+        // Giữ phím vượt 0.20s khi hàng đợi trống thì nạp thêm 1 nhịp giữ
+        if isFingerDown && currentKey != HyundaiHHTProtocol.keyNUL,
+           Date().timeIntervalSince(keyDownTimestamp) >= tapHoldRepeatDelay,
+           carTopKeyQueue.isEmpty && carTopPendingNulsRemaining == 0 {
+            carTopKeyQueue.append(currentKey)
+        }
+
+        // Gửi NUL ngắt nhịp sau phím (tối thiểu 1-2 NUL)
+        if carTopPendingNulsRemaining > 0 {
+            carTopPendingNulsRemaining -= 1
+            enqueueWrite(HyundaiHHTProtocol.keyNUL)
             return
+        }
+
+        // Phát phím tiếp theo trong hàng đợi
+        if let nextKey = carTopKeyQueue.first {
+            carTopKeyQueue.removeFirst()
+            carTopPendingNulsRemaining = carTopMinNulGap
+            sendKeyNow(nextKey)
+            return
+        }
+
+        if !isFingerDown {
+            currentKey = HyundaiHHTProtocol.keyNUL
         }
         enqueueWrite(HyundaiHHTProtocol.keyNUL)
-    }
-
-    private func tapProtocolTick() {
-        if isFingerDown && Date().timeIntervalSince(keyDownTimestamp) > 10.0 {
-            isFingerDown = false
-        }
-        if !tapQueue.isEmpty {
-            if nulSinceKey >= tapMinNulGap {
-                sendKeyByte(tapQueue.removeFirst())
-            } else {
-                sendNulByte()
-            }
-            return
-        }
-        if isFingerDown && currentKey != HyundaiHHTProtocol.keyNUL &&
-           Date().timeIntervalSince(keyDownTimestamp) > tapHoldRepeatDelay {
-            if nulSinceKey >= tapMinNulGap {
-                sendKeyByte(currentKey)
-            } else {
-                sendNulByte()
-            }
-            return
-        }
-        if !isFingerDown { currentKey = HyundaiHHTProtocol.keyNUL }
-        sendNulByte()
     }
 
     private func startHeartbeat() {
@@ -1369,8 +1449,8 @@ caretY = 0
 
     private func protocolTick() {
         guard handshakePhase == .established else { return }
-        if useTapKeys {
-            tapProtocolTick()
+        if carTopModeFlag {
+            carTopProtocolTick()
             return
         }
         guard !isRepeating, Date().timeIntervalSince(lastKeyTx) >= 0.1 else { return }
@@ -1397,7 +1477,7 @@ caretY = 0
                     return false
                 }
             } else {
-                if !txQueue.isEmpty && !useTapKeys { return }
+                if !txQueue.isEmpty { return }
             }
             if txQueue.count >= 4 {
                 txQueue.removeFirst()
@@ -1415,14 +1495,11 @@ caretY = 0
               let peripheral = connectedPeripheral,
               let char = writeCharacteristic else { return }
         let useNoResponse = char.properties.contains(.writeWithoutResponse)
-        // Bộ đệm BLE đầy: iOS sẽ âm thầm bỏ gói. Giữ gói trong hàng đợi, chờ peripheralIsReady
-        // (kèm một lần thử lại phòng khi callback không tới).
         if useNoResponse && !peripheral.canSendWriteWithoutResponse {
             schedulePumpRetry(after: 0.05)
             return
         }
         var packet = txQueue.removeFirst()
-        // Gói dài hơn MTU (ví dụ gói PCB 22 byte trên module chỉ nhận 20 byte) thì tách ra gửi nối tiếp
         if useNoResponse {
             let maxLen = max(1, peripheral.maximumWriteValueLength(for: .withoutResponse))
             if packet.count > maxLen {
@@ -1433,14 +1510,12 @@ caretY = 0
         lastTxTimestamp = Date()
         recordTX(packet)
         
-        // Đếm chính xác số byte NUL thực tế đã đẩy xuống BLE (chuẩn nhịp ngắt phím Android)
         if packet == Data([HyundaiHHTProtocol.keyNUL]) {
             nulSinceKey = min(nulSinceKey + 1, 99)
         } else {
             nulSinceKey = 0
         }
         
-        // Ưu tiên .withoutResponse chuẩn Android để giảm độ trễ phím
         if useNoResponse {
             peripheral.writeValue(packet, for: char, type: .withoutResponse)
             if !txQueue.isEmpty {
@@ -1452,7 +1527,7 @@ caretY = 0
             peripheral.writeValue(packet, for: char, type: .withResponse)
         }
     }
-    // Chỉ một lần hẹn pumpWrites tại một thời điểm, tránh dồn nhiều callback
+
     private func schedulePumpRetry(after delay: TimeInterval) {
         guard !pumpRetryScheduled else { return }
         pumpRetryScheduled = true
@@ -1463,36 +1538,42 @@ caretY = 0
         }
     }
 
-    // iOS gọi khi bộ đệm ghi .withoutResponse trống trở lại
     func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
         pumpWrites()
     }
 
-private func startRSSITimer() {
-rssiTimer?.cancel()
-let timer = DispatchSource.makeTimerSource(queue: bleQueue)
-timer.schedule(deadline: .now() + 1.5, repeating: 1.5)
-timer.setEventHandler { [weak self] in
-guard let self = self else { return }
-self.connectedPeripheral?.readRSSI()
-}
-timer.resume()
-rssiTimer = timer
-}
-private func stopTimers() {
-connectionTimeoutWork?.cancel()
-connectionTimeoutWork = nil
-handshakeGen += 1
-heartbeatTimer?.cancel()
-heartbeatTimer = nil
-rssiTimer?.cancel()
-rssiTimer = nil
-handshakeTimeoutWork?.cancel()
-handshakeTimeoutWork = nil
-stopKey()
-tapQueue.removeAll()
-nulSinceKey = 99
-txQueue.removeAll()
-writeInFlight = false
-}
+    private func startRSSITimer() {
+        rssiTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: bleQueue)
+        timer.schedule(deadline: .now() + 1.5, repeating: 1.5)
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            self.connectedPeripheral?.readRSSI()
+        }
+        timer.resume()
+        rssiTimer = timer
+    }
+
+    private func stopTimers() {
+        connectionTimeoutWork?.cancel()
+        connectionTimeoutWork = nil
+        handshakeGen += 1
+        heartbeatTimer?.cancel()
+        heartbeatTimer = nil
+        rssiTimer?.cancel()
+        rssiTimer = nil
+        handshakeTimeoutWork?.cancel()
+        handshakeTimeoutWork = nil
+        stopKey()
+        autoCarTopDetected = false
+        manualCarTopOverride = false
+        carTopModeFlag = false
+        carTopKeyQueue.removeAll()
+        carTopPendingNulsRemaining = 0
+        recentTouchTimestamps.removeAll()
+        touchBurstCooldownUntil = .distantPast
+        nulSinceKey = 99
+        txQueue.removeAll()
+        writeInFlight = false
+    }
 }

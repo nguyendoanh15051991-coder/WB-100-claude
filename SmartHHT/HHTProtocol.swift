@@ -4,20 +4,19 @@ import CoreBluetooth
 import AVFoundation
 import ReplayKit
 
-// 3 chế độ chọn Board gọn nhẹ, tự động nhận diện WBVF / WBVF2
+// 2 lựa chọn Board. Bo chậm (top controller cartop, tủ nhóm HRGC) được app tự nhận diện từ chữ trên LCD,
+// không cần chọn tay (xem HyundaiBLEManager.detectSlowBoard).
 enum SelectedBoardType: String, CaseIterable, Identifiable {
     case wbvf = "WBVF"
     case gsp  = "GSP"
-    case etc  = "ETC (CTC / DINV / GROUP / CTWS1,2)"
     
     var id: String { rawValue }
     
-    // Danh sách chỉ số gói 22-byte cần gửi (rỗng = bỏ qua như ETC)
+    // Danh sách chỉ số gói 22-byte cần gửi
     var pcbCodeIndices: [Int] {
         switch self {
         case .wbvf: return [0, 2] // Thử WBVF (0) trước, sau 500ms chưa có phản hồi thì gửi tiếp WBVF2 (2)
         case .gsp:  return [1]    // Gửi thẳng GSP / GT (1)
-        case .etc:  return [] // Dùng bộ mã WBVF để bắt tay mở cổng giao tiếp
         }
     }
 }
