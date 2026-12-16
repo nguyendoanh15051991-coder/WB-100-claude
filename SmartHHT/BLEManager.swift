@@ -760,10 +760,14 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
                 if let tableIndex = HyundaiHHTProtocol.positionTable.firstIndex(of: posValue) {
                     caretY = tableIndex / HyundaiHHTProtocol.lcdCols
                     caretX = tableIndex % HyundaiHHTProtocol.lcdCols
-                } else {
-                    caretY = HyundaiHHTProtocol.lcdRows
                 }
+                // Bỏ nhánh else { caretY = 4 } để không bao giờ khóa mất chữ phía sau
             } else {
+                // Tự động xuống dòng nếu nhận liên tiếp quá 20 ký tự trên 1 hàng
+                if caretX >= HyundaiHHTProtocol.lcdCols {
+                    caretX = 0
+                    caretY = (caretY + 1) % HyundaiHHTProtocol.lcdRows
+                }
                 if caretY < HyundaiHHTProtocol.lcdRows && caretX < HyundaiHHTProtocol.lcdCols {
                     if caretY == 0 {
                         rawByteRow0.setItem(at: caretX, value: byte)
@@ -1577,3 +1581,4 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         writeInFlight = false
     }
 }
+```[cite: 9]
