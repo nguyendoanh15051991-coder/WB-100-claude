@@ -147,13 +147,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var rawByteRow0: [UInt8] = Array(repeating: 0x20, count: HyundaiHHTProtocol.lcdCols)
     private var caretX: Int = 0
     private var caretY: Int = 0
-    // Bộ chống mất mảnh dữ liệu (module chính hãng HE-BLE-HHT đẩy luồng LCD theo từng mảnh ~16 byte và hay rơi mảnh).
-    // Ký tự đến SAU một gói đã kết thúc giữa dòng chỉ được ghi lên LCD khi kiểm chứng được là liền mạch:
-    // (số ký tự đã có + số ký tự chờ) phải đúng bằng hết dòng VÀ ngay sau đó là byte địa chỉ mới.
-    // Không đạt thì bỏ, tuyệt đối không ghi bừa / không tràn sang dòng khác. Đặt false để về cách cũ.
-    private let gapGuardEnabled = true
-    private var runOpen = false                 // đang có dòng dở (đã nhận byte địa chỉ, chưa tới cuối dòng)
-    private var runPending: [UInt8] = []        // ký tự ở gói sau, chờ kiểm chứng
+
     private var clearErrorWork: DispatchWorkItem?
     private var flushScheduled = false
     private var isStreaming = false
@@ -735,81 +729,45 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     private func parseHyundaiStream(_ data: Data) {
         var isUpdated = false
-        var anchored = false   // trong gói này đã gặp byte địa chỉ => ký tự theo sau chắc chắn đúng vị trí
         let cols = HyundaiHHTProtocol.lcdCols
+        let rows = HyundaiHHTProtocol.lcdRows
+
         for byte in data {
             recordRXLow(byte)
+
             if (byte & 0x80) == 0x80 {
-                // Byte địa chỉ mới: chốt (hoặc bỏ) phần ký tự chờ của dòng trước
-                if gapGuardEnabled, runOpen, !runPending.isEmpty {
-                    if commitPendingRun() { isUpdated = true }
+                if let cellIndex = HyundaiHHTProtocol.lcdCellIndex(forAddressByte: byte) {
+                    caretY = cellIndex / cols
+                    caretX = cellIndex % cols
                 }
-                runPending.removeAll()
-                let posValue = byte & 0x7F
-                if let tableIndex = HyundaiHHTProtocol.positionTable.firstIndex(of: posValue) {
-                    caretY = tableIndex / HyundaiHHTProtocol.lcdCols
-                    caretX = tableIndex % HyundaiHHTProtocol.lcdCols
+                continue
+            }
+
+            // Bỏ qua byte 0x00
+            guard byte != 0x00 else { continue }
+
+            if caretX >= cols {
+                caretX = 0
+                caretY = (caretY + 1) % rows
+            }
+
+            if caretY < rows && caretX < cols {
+                if caretY == 0 {
+                    rawByteRow0.setItem(at: caretX, value: byte)
                 }
-                // Bỏ nhánh else { caretY = 4 } để không bao giờ khóa mất chữ phía sau
-                anchored = true
-                runOpen = true
-            } else if gapGuardEnabled && !anchored {
-                // Ký tự đầu gói nhưng chưa có byte địa chỉ: có thể là phần đuôi của dòng dở ở gói trước,
-                // cũng có thể là mảnh bị rơi mất đoạn giữa. Chưa ghi, chỉ để chờ kiểm chứng.
-                guard runOpen else { continue }          // không biết thuộc dòng nào -> bỏ
-                runPending.append(byte)
-                if caretX + runPending.count > cols {    // dài quá dòng => chắc chắn có mảnh rơi
-                    runPending.removeAll()
-                    runOpen = false
+                let char = HyundaiHHTProtocol.decodeHHTByte(byte)
+                if var row = screenBuffer.item(at: caretY), row.item(at: caretX) != char {
+                    row.setItem(at: caretX, value: char)
+                    screenBuffer.setItem(at: caretY, value: row)
+                    isUpdated = true
                 }
-            } else {
-                // Tự động xuống dòng nếu nhận liên tiếp quá 20 ký tự trên 1 hàng
-                if caretX >= cols {
-                    caretX = 0
-                    caretY = (caretY + 1) % HyundaiHHTProtocol.lcdRows
-                }
-                if caretY < HyundaiHHTProtocol.lcdRows && caretX < cols {
-                    if caretY == 0 {
-                        rawByteRow0.setItem(at: caretX, value: byte)
-                    }
-                    let char = HyundaiHHTProtocol.decodeHHTByte(byte)
-                    if var row = screenBuffer.item(at: caretY), row.item(at: caretX) != char {
-                        row.setItem(at: caretX, value: char)
-                        screenBuffer.setItem(at: caretY, value: row)
-                        isUpdated = true
-                    }
-                    caretX += 1
-                }
-                runOpen = caretX < cols
+                caretX += 1
             }
         }
+
         if isUpdated {
             scheduleLCDFlush()
         }
-    }
-
-    // Ghi phần ký tự chờ lên LCD nếu và chỉ nếu nó lấp đúng hết dòng. Trả về true nếu màn hình có thay đổi.
-    @discardableResult
-    private func commitPendingRun() -> Bool {
-        defer { runPending.removeAll() }
-        let cols = HyundaiHHTProtocol.lcdCols
-        guard caretY < HyundaiHHTProtocol.lcdRows,
-              caretX + runPending.count == cols else { return false }
-        var changed = false
-        for byte in runPending {
-            if caretY == 0 {
-                rawByteRow0.setItem(at: caretX, value: byte)
-            }
-            let char = HyundaiHHTProtocol.decodeHHTByte(byte)
-            if var row = screenBuffer.item(at: caretY), row.item(at: caretX) != char {
-                row.setItem(at: caretX, value: char)
-                screenBuffer.setItem(at: caretY, value: row)
-                changed = true
-            }
-            caretX += 1
-        }
-        runOpen = false
-        return changed
     }
 
     private func scheduleLCDFlush() {
@@ -1301,8 +1259,6 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         rawByteRow0 = Array(repeating: 0x20, count: HyundaiHHTProtocol.lcdCols)
         caretX = 0
         caretY = 0
-        runOpen = false
-        runPending.removeAll()
     }
 
     // MARK: - Điều khiển phím (Ngưỡng 0.20s + Chế độ Car Top tự động 1 byte/100ms kèm 1-2 NUL)

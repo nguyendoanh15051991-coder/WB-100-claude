@@ -4,19 +4,20 @@ import CoreBluetooth
 import AVFoundation
 import ReplayKit
 
-// 2 lựa chọn Board. Bo chậm (top controller cartop, tủ nhóm HRGC) được app tự nhận diện từ chữ trên LCD,
-// không cần chọn tay (xem HyundaiBLEManager.detectSlowBoard).
+// 3 chế độ chọn Board gọn nhẹ, tự động nhận diện WBVF / WBVF2
 enum SelectedBoardType: String, CaseIterable, Identifiable {
     case wbvf = "WBVF"
     case gsp  = "GSP"
+    case etc  = "ETC (CTC / DINV / GROUP / CTWS1,2)"
     
     var id: String { rawValue }
     
-    // Danh sách chỉ số gói 22-byte cần gửi
+    // Danh sách chỉ số gói 22-byte cần gửi (rỗng = bỏ qua như ETC)
     var pcbCodeIndices: [Int] {
         switch self {
         case .wbvf: return [0, 2] // Thử WBVF (0) trước, sau 500ms chưa có phản hồi thì gửi tiếp WBVF2 (2)
         case .gsp:  return [1]    // Gửi thẳng GSP / GT (1)
+        case .etc:  return [] // Dùng bộ mã WBVF để bắt tay mở cổng giao tiếp
         }
     }
 }
@@ -313,13 +314,23 @@ case .gt: return gtSignalNames
 }
 }
 static let positionTable: [UInt8] = {
-var table: [UInt8] = []
-for i in 0..<20 { table.append(UInt8(i)) }
-for i in 64..<84 { table.append(UInt8(i)) }
-for i in 20..<40 { table.append(UInt8(i)) }
-for i in 84..<104 { table.append(UInt8(i)) }
-return table
+    var table: [UInt8] = []
+    // Hàng 0 (0..<20): 0x80...0x93 -> byte & 0x7F = 0x00...0x13
+    for i in 0..<20 { table.append(UInt8(0x00 + i)) }
+    // Hàng 1 (20..<40): 0xC0...0xD3 -> byte & 0x7F = 0x40...0x53
+    for i in 0..<20 { table.append(UInt8(0x40 + i)) }
+    // Hàng 2 (40..<60): 0x94...0xA7 -> byte & 0x7F = 0x14...0x27
+    for i in 0..<20 { table.append(UInt8(0x14 + i)) }
+    // Hàng 3 (60..<80): 0xD4...0xE7 -> byte & 0x7F = 0x54...0x67
+    for i in 0..<20 { table.append(UInt8(0x54 + i)) }
+    return table
 }()
+
+static func lcdCellIndex(forAddressByte byte: UInt8) -> Int? {
+    guard (byte & 0x80) == 0x80 else { return nil }
+    let posValue = byte & 0x7F
+    return positionTable.firstIndex(of: posValue)
+}
 static let flagSymbols: Set = [
 Character("\u{E007}"),
 Character("\u{E006}"),
