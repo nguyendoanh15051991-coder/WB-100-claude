@@ -1581,4 +1581,3 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         writeInFlight = false
     }
 }
-```[cite: 9]
