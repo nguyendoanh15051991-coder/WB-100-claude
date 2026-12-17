@@ -9,9 +9,8 @@ struct LCDScreenView: View {
     let flash: Bool
     var body: some View {
         GeometryReader { geo in
-            // 20 ô dữ liệu + 2 ô lề trái/phải (0.6 * 2 = 1.2) -> tổng 21.2
             let innerWidth = max(200, geo.size.width - 42)
-            let computedFontSize = (innerWidth / 21.2) * 1.32
+            let computedFontSize = (innerWidth / 20.0) * 1.35
             ZStack {
                 VStack(alignment: .center, spacing: 5) {
                     ForEach(0..<4, id: \.self) { i in
@@ -197,7 +196,7 @@ struct FlagBarsIcon: View {
         case Character("\u{E005}"): return (true, false, true)   // byte 5: trên + dưới
         case Character("\u{E004}"): return (true, false, false)
         case Character("\u{E003}"): return (false, true, true)   // byte 3: giữa + dưới
-        default:                    return (false, false, false)
+        default:             return (false, false, false)
         }
     }
     var body: some View {
@@ -223,23 +222,110 @@ struct FlagBarsIcon: View {
 struct LCDLineText: View, Equatable {
     let row: LCDRow
     let fontSize: CGFloat
+    // true  : 20 ô dữ liệu giữ nguyên từng cột như app Android (cột 0 vẫn là cột 0, không dồn dòng, không đẩy ký tự ra lề).
+    //         Hai lề trái / phải chỉ là chỗ trống dành riêng, tổng cộng mỗi dòng 22 ô.
+    // false : kiểu cũ (đẩy cột đầu / mũi tên ra lề trái và dồn cả dòng sang trái).
+    static let androidExactColumns = true
+    // false: không có cột lề trái/phải, 20 ô trải kín bề ngang giống màn hình Android. true: thêm 1 ô lề mỗi bên (22 ô).
+    static let showSideMargins = false
 
-    // 20 ô dữ liệu giữ nguyên từng cột như app Android (cột 0 vẫn là cột 0, không dồn dòng, không đẩy ký tự ra lề).
-    // Hai lề trái / phải là khoảng trống cân đối, tổng cộng mỗi dòng 22 ô.
     static func formatLCDLine(_ raw: String) -> (leftArrow: String, chars: [Character]) {
-        let exact = raw.padding(toLength: HyundaiHHTProtocol.lcdCols, withPad: " ", startingAt: 0)
-        return (" ", Array(exact.prefix(HyundaiHHTProtocol.lcdCols)))
+        if androidExactColumns {
+            let exact = raw.padding(toLength: HyundaiHHTProtocol.lcdCols, withPad: " ", startingAt: 0)
+            return (" ", Array(exact.prefix(HyundaiHHTProtocol.lcdCols)))
+        }
+        return formatLCDLineLegacy(raw)
     }
 
+    static func formatLCDLineLegacy(_ raw: String) -> (leftArrow: String, chars: [Character]) {
+        let padded = raw.padding(toLength: HyundaiHHTProtocol.lcdCols, withPad: " ", startingAt: 0)
+        var arr = Array(padded)
+        var leftArrow = " "
+        let dirSymbols: Set<Character> = [Character("▲"), Character("▼")]
+        let flagSymbols = HyundaiHHTProtocol.flagSymbols
+        let currentStr = String(arr)
+        if currentStr.range(of: "[0-9]{2}:[0-9]{2}:[0-9]{2}", options: .regularExpression) != nil,
+           let colonIdx = currentStr.firstIndex(of: ":"),
+           colonIdx >= currentStr.index(currentStr.startIndex, offsetBy: 2) {
+            let c0 = arr.item(at: 0) ?? Character(" ")
+            let c1 = arr.item(at: 1) ?? Character(" ")
+            if dirSymbols.contains(c0) {
+                leftArrow = String(c0)
+                arr.removeFirst()
+                arr.append(Character(" "))
+            } else if c0 == Character(" ") && dirSymbols.contains(c1) {
+                leftArrow = String(c1)
+                arr.removeFirst(2)
+                arr.append(Character(" "))
+                arr.append(Character(" "))
+            }
+            var flagChar: Character = Character(" ")
+            let f0 = arr.item(at: 0) ?? Character(" ")
+            let f1 = arr.item(at: 1) ?? Character(" ")
+            if flagSymbols.contains(f0) {
+                flagChar = f0
+                arr.removeFirst()
+            } else if f0 == Character(" ") && flagSymbols.contains(f1) {
+                flagChar = f1
+                arr.removeFirst(2)
+            }
+            let restStr = String(arr)
+            if let rColonIdx = restStr.firstIndex(of: ":"),
+               rColonIdx >= restStr.index(restStr.startIndex, offsetBy: 2) {
+                let timeStart = restStr.index(rColonIdx, offsetBy: -2)
+                let floorPartRaw = String(restStr[..<timeStart]).trimmingCharacters(in: .whitespaces)
+                let timePart = String(restStr[timeStart...]).trimmingCharacters(in: .whitespaces)
+                let floorClean = floorPartRaw
+                    .replacingOccurrences(of: "( ", with: "(")
+                    .replacingOccurrences(of: " )", with: ")")
+                let remainingCols = HyundaiHHTProtocol.lcdCols - 1
+                let spaceCount = max(1, remainingCols - floorClean.count - timePart.count)
+                let content = (floorClean + String(repeating: " ", count: spaceCount) + timePart)
+                    .padding(toLength: remainingCols, withPad: " ", startingAt: 0)
+                var finalChars: [Character] = [flagChar]
+                finalChars.append(contentsOf: content.prefix(remainingCols))
+                return (leftArrow, finalChars)
+            }
+        }
+        // Cột đầu là mũi tên (kể cả con trỏ menu ">" của tủ nhóm) hoặc khoảng trắng thì đưa ra cột lề.
+        // Cột đầu là chữ thì giữ đủ 20 ký tự, đẩy vào trong cột lề.
+        if let first = arr.first,
+           first == Character(" ") || first == Character("→") || first == Character(">") || dirSymbols.contains(first) {
+            leftArrow = String(first)
+            arr.removeFirst()
+            arr.append(Character(" "))
+        }
+        let bodyStr = String(arr)
+        let finalPadded = bodyStr.padding(toLength: HyundaiHHTProtocol.lcdCols, withPad: " ", startingAt: 0)
+        return (leftArrow, Array(finalPadded.prefix(HyundaiHHTProtocol.lcdCols)))
+    }
+    static func cleanBracketSpacing(_ raw: String) -> String {
+        guard let openIdx = raw.firstIndex(of: "("),
+              let closeIdx = raw[openIdx...].firstIndex(of: ")"),
+              openIdx < closeIdx else {
+            return raw
+        }
+        let inside = raw[raw.index(after: openIdx)..<closeIdx].trimmingCharacters(in: .whitespaces)
+        let prefix = raw[..<openIdx]
+        let suffix = raw[raw.index(after: closeIdx)...]
+        let compact = String(prefix) + "(" + inside + ")" + String(suffix)
+        let removedSpaces = raw.count - compact.count
+        if removedSpaces > 0 {
+            return compact + String(repeating: " ", count: removedSpaces)
+        }
+        return compact
+    }
     var body: some View {
         let list = row.chars
         let marginWidth = fontSize * 0.6
         HStack(spacing: 0) {
-            // Lề trái (1 ô)
-            Text(row.leftArrow)
-                .font(.system(size: fontSize * 0.9, weight: .bold, design: .monospaced))
-                .foregroundColor(Color(red: 0.05, green: 0.15, blue: 0.05))
-                .frame(width: marginWidth)
+            // Lề trái: mặc định TẮT. Màn hình thả trôi như Android: 20 ô dữ liệu trải kín bề ngang, không lề, không căn.
+            if LCDLineText.showSideMargins {
+                Text(row.leftArrow)
+                    .font(.system(size: fontSize * 0.9, weight: .bold, design: .monospaced))
+                    .foregroundColor(Color(red: 0.05, green: 0.15, blue: 0.05))
+                    .frame(width: marginWidth)
+            }
             // 20 ô dữ liệu, đúng cột như Android
             Group {
                 charCell(list, 0); charCell(list, 1); charCell(list, 2); charCell(list, 3); charCell(list, 4)
@@ -249,13 +335,14 @@ struct LCDLineText: View, Equatable {
                 charCell(list, 10); charCell(list, 11); charCell(list, 12); charCell(list, 13); charCell(list, 14)
                 charCell(list, 15); charCell(list, 16); charCell(list, 17); charCell(list, 18); charCell(list, 19)
             }
-            // Lề phải (1 ô) cùng bề rộng với lề trái
-            Color.clear
-                .frame(width: marginWidth, height: 1)
+            // Lề phải: mặc định TẮT (xem showSideMargins)
+            if LCDLineText.showSideMargins {
+                Color.clear
+                    .frame(width: marginWidth, height: 1)
+            }
         }
         .frame(maxWidth: .infinity)
     }
-
     @ViewBuilder
     private func charCell(_ list: [Character], _ idx: Int) -> some View {
         let ch: Character = list.item(at: idx) ?? Character(" ")
@@ -312,7 +399,7 @@ struct HHTButton: View {
                     }
                 }
         )
-        .onChange(of: isPressed) { pressed in
+            .onChange(of: isPressed) { pressed in
             if pressed {
                 onPressDown()
             } else {
