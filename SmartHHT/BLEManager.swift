@@ -66,43 +66,43 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var pendingGroupParam: GroupParamMatch?
     private var groupParamWork: DispatchWorkItem?
 
-    // Chế độ phím Car Top: tự động bật khi LCD hiện CARTOP CONTROLLER / DOOR OPERATOR / CTW3S
+    // Chế độ phím Car Top: tự động bật khi LCD hiện CARTOP CONTROLLER / DOOR OPERATOR / CTW3S / CTW3S2
     @Published private(set) var carTopMode: Bool = false
-    private var carTopModeFlag = false
+    private var isSlowBoard = false
     private var autoCarTopDetected = false
+    // Đã nhận ra đúng bo Car Top (thấy chữ CAR TOP CONTROLLER ít nhất một lần): giữ chế độ phím chậm cho tới khi ngắt kết nối.
+    // Chữ này chỉ hiện ở màn hình chính, vào menu là mất; không được tắt chế độ chậm chỉ vì màn hình đã đổi.
+    private var carTopLatched = false
     private var manualCarTopOverride = false
-    private var carTopKeyQueue: [UInt8] = []
-    private var carTopPendingNulsRemaining = 0
-    private let carTopMaxQueueSize = 8
-    private let carTopMinNulGap = 2 // tối thiểu 1-2 NUL ngắt sau mỗi phím
+    private let carTopRepeatInterval: TimeInterval = 0.25
+    private let carTopMinHoldSeconds: TimeInterval = 0.12
+    private let carTopInitialDelay: TimeInterval = 0.04
 
     func setManualCarTopMode(_ enabled: Bool) {
         updateUI { self.carTopMode = enabled }
         bleQueue.async {
             self.manualCarTopOverride = enabled
-            self.carTopModeFlag = enabled || self.autoCarTopDetected
-            if !self.carTopModeFlag {
-                self.carTopKeyQueue.removeAll()
-                self.carTopPendingNulsRemaining = 0
-            }
+            self.isSlowBoard = enabled || self.autoCarTopDetected
         }
     }
 
     private func syncCarTopModeFromLCD(lines: [String]) {
-        let combined = lines.joined(separator: " ").uppercased()
-        let isCarTopScreen = combined.contains("CARTOP CONTROLLER")
-            || combined.contains("DOOR OPERATOR")
-            || combined.contains("CTW3S")
+        let combined = lines.joined(separator: " ")
+        let upper = combined.uppercased()
+        // Bỏ hết khoảng trắng để "CAR TOP CONTROLLER" và "CARTOP CONTROLLER" đều khớp
+        let compact = upper.filter { !$0.isWhitespace }
+        if compact.contains("CARTOPCONTROLLER") { carTopLatched = true }
+        let isCarTopScreen = carTopLatched
+            || upper.contains("DOOR OPERATOR")
+            || upper.contains("CTW3S")
+            || upper.contains("CTW3S2")
+            || combined.range(of: "Car Top Controller", options: .caseInsensitive) != nil
 
         guard isCarTopScreen != autoCarTopDetected else { return }
         autoCarTopDetected = isCarTopScreen
 
         let nextCarTop = manualCarTopOverride || isCarTopScreen
-        carTopModeFlag = nextCarTop
-        if !nextCarTop {
-            carTopKeyQueue.removeAll()
-            carTopPendingNulsRemaining = 0
-        }
+        isSlowBoard = nextCarTop
         recordNote(nextCarTop ? "CARTOP KEY MODE: ON" : "CARTOP KEY MODE: OFF")
         updateUI {
             if self.carTopMode != nextCarTop {
@@ -148,6 +148,13 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var rawByteRow0: [UInt8] = Array(repeating: 0x20, count: HyundaiHHTProtocol.lcdCols)
     private var caretX: Int = 0
     private var caretY: Int = 0
+    // Bộ chống mất mảnh dữ liệu (module chính hãng HE-BLE-HHT đẩy luồng LCD theo từng mảnh ~16 byte và hay rơi mảnh).
+    // Ký tự đến SAU một gói đã kết thúc giữa dòng chỉ được ghi lên LCD khi kiểm chứng được là liền mạch:
+    // (số ký tự đã có + số ký tự chờ) phải đúng bằng hết dòng VÀ ngay sau đó là byte địa chỉ mới.
+    // Không đạt thì bỏ, tuyệt đối không ghi bừa / không tràn sang dòng khác. Đặt false để về cách cũ.
+    private let gapGuardEnabled = true
+    private var runOpen = false                 // đang có dòng dở (đã nhận byte địa chỉ, chưa tới cuối dòng)
+    private var runPending: [UInt8] = []        // ký tự ở gói sau, chờ kiểm chứng
     private var clearErrorWork: DispatchWorkItem?
     private var flushScheduled = false
     private var isStreaming = false
@@ -284,10 +291,9 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             self.floorLabelMap.reset()
             self.lastDirectionSeen = .distantPast
             self.autoCarTopDetected = false
+            self.carTopLatched = false
             self.manualCarTopOverride = false
-            self.carTopModeFlag = false
-            self.carTopKeyQueue.removeAll()
-            self.carTopPendingNulsRemaining = 0
+            self.isSlowBoard = false
         }
         updateUI {
             self.carTopMode = false
@@ -753,22 +759,40 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     private func parseHyundaiStream(_ data: Data) {
         var isUpdated = false
+        var anchored = false   // trong gói này đã gặp byte địa chỉ => ký tự theo sau chắc chắn đúng vị trí
+        let cols = HyundaiHHTProtocol.lcdCols
         for byte in data {
             recordRXLow(byte)
             if (byte & 0x80) == 0x80 {
+                // Byte địa chỉ mới: chốt (hoặc bỏ) phần ký tự chờ của dòng trước
+                if gapGuardEnabled, runOpen, !runPending.isEmpty {
+                    if commitPendingRun() { isUpdated = true }
+                }
+                runPending.removeAll()
                 let posValue = byte & 0x7F
                 if let tableIndex = HyundaiHHTProtocol.positionTable.firstIndex(of: posValue) {
                     caretY = tableIndex / HyundaiHHTProtocol.lcdCols
                     caretX = tableIndex % HyundaiHHTProtocol.lcdCols
                 }
                 // Bỏ nhánh else { caretY = 4 } để không bao giờ khóa mất chữ phía sau
+                anchored = true
+                runOpen = true
+            } else if gapGuardEnabled && !anchored {
+                // Ký tự đầu gói nhưng chưa có byte địa chỉ: có thể là phần đuôi của dòng dở ở gói trước,
+                // cũng có thể là mảnh bị rơi mất đoạn giữa. Chưa ghi, chỉ để chờ kiểm chứng.
+                guard runOpen else { continue }          // không biết thuộc dòng nào -> bỏ
+                runPending.append(byte)
+                if caretX + runPending.count > cols {    // dài quá dòng => chắc chắn có mảnh rơi
+                    runPending.removeAll()
+                    runOpen = false
+                }
             } else {
                 // Tự động xuống dòng nếu nhận liên tiếp quá 20 ký tự trên 1 hàng
-                if caretX >= HyundaiHHTProtocol.lcdCols {
+                if caretX >= cols {
                     caretX = 0
                     caretY = (caretY + 1) % HyundaiHHTProtocol.lcdRows
                 }
-                if caretY < HyundaiHHTProtocol.lcdRows && caretX < HyundaiHHTProtocol.lcdCols {
+                if caretY < HyundaiHHTProtocol.lcdRows && caretX < cols {
                     if caretY == 0 {
                         rawByteRow0.setItem(at: caretX, value: byte)
                     }
@@ -780,11 +804,36 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
                     }
                     caretX += 1
                 }
+                runOpen = caretX < cols
             }
         }
         if isUpdated {
             scheduleLCDFlush()
         }
+    }
+
+    // Ghi phần ký tự chờ lên LCD nếu và chỉ nếu nó lấp đúng hết dòng. Trả về true nếu màn hình có thay đổi.
+    @discardableResult
+    private func commitPendingRun() -> Bool {
+        defer { runPending.removeAll() }
+        let cols = HyundaiHHTProtocol.lcdCols
+        guard caretY < HyundaiHHTProtocol.lcdRows,
+              caretX + runPending.count == cols else { return false }
+        var changed = false
+        for byte in runPending {
+            if caretY == 0 {
+                rawByteRow0.setItem(at: caretX, value: byte)
+            }
+            let char = HyundaiHHTProtocol.decodeHHTByte(byte)
+            if var row = screenBuffer.item(at: caretY), row.item(at: caretX) != char {
+                row.setItem(at: caretX, value: char)
+                screenBuffer.setItem(at: caretY, value: row)
+                changed = true
+            }
+            caretX += 1
+        }
+        runOpen = false
+        return changed
     }
 
     private func scheduleLCDFlush() {
@@ -1276,9 +1325,11 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         rawByteRow0 = Array(repeating: 0x20, count: HyundaiHHTProtocol.lcdCols)
         caretX = 0
         caretY = 0
+        runOpen = false
+        runPending.removeAll()
     }
 
-    // MARK: - Điều khiển phím (Ngưỡng 0.20s + Chế độ Car Top tự động 1 byte/100ms kèm 1-2 NUL)
+    // MARK: - Điều khiển phím (Ngưỡng 0.20s + Chế độ Car Top isSlowBoard: delay 0.04s, lặp 0.25s, giữ tối thiểu 0.12s)
     private func registerTouchAndCheckBurst() -> Bool {
         let now = Date()
         if now < touchBurstCooldownUntil {
@@ -1291,8 +1342,6 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             recentTouchTimestamps.removeAll()
             touchBurstCooldownUntil = now.addingTimeInterval(touchBurstCooldownDuration)
             stopKey()
-            carTopKeyQueue.removeAll()
-            carTopPendingNulsRemaining = 0
             txQueue.removeAll()
             if handshakePhase == .established {
                 enqueueWrite(HyundaiHHTProtocol.keyNUL)
@@ -1310,23 +1359,36 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             guard self.writeCharacteristic != nil, self.handshakePhase == .established else { return }
             guard !self.registerTouchAndCheckBurst() else { return }
 
-            // Nhánh Car Top: 1 byte / 100ms, chạm đầu gửi ngay, các lần sau xếp hàng + ngắt 1-2 NUL
-            if self.carTopModeFlag {
+            // Nhánh Car Top: dãn nhịp 0.04s trước phím đầu, lặp 0.25s, giữ tối thiểu 0.12s trước khi gửi NUL
+            if self.isSlowBoard {
+                if self.currentKey != HyundaiHHTProtocol.keyNUL {
+                    self.writeByteDirect(HyundaiHHTProtocol.keyNUL)
+                }
                 self.isFingerDown = true
                 self.currentKey = keyCode
                 self.keyDownTimestamp = Date()
 
-                let canSendImmediately = self.carTopKeyQueue.isEmpty
-                    && self.carTopPendingNulsRemaining == 0
-                    && self.txQueue.isEmpty
-                    && !self.writeInFlight
-
-                if canSendImmediately {
-                    self.carTopPendingNulsRemaining = self.carTopMinNulGap
+                self.bleQueue.asyncAfter(deadline: .now() + self.carTopInitialDelay) { [weak self] in
+                    guard let self = self,
+                          self.isFingerDown,
+                          self.currentKey == keyCode,
+                          self.handshakePhase == .established else { return }
                     self.sendKeyNow(keyCode)
-                } else if self.carTopKeyQueue.count < self.carTopMaxQueueSize {
-                    self.carTopKeyQueue.append(keyCode)
                 }
+
+                self.keyRepeatTimer?.cancel()
+                let timer = DispatchSource.makeTimerSource(queue: self.bleQueue)
+                timer.schedule(deadline: .now() + self.carTopRepeatInterval, repeating: self.carTopRepeatInterval)
+                timer.setEventHandler { [weak self] in
+                    guard let self = self,
+                          self.isFingerDown,
+                          self.currentKey == keyCode,
+                          self.handshakePhase == .established else { return }
+                    self.isRepeating = true
+                    self.sendKeyNow(keyCode)
+                }
+                timer.resume()
+                self.keyRepeatTimer = timer
                 return
             }
 
@@ -1349,21 +1411,39 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     func touchUpHHTKey(_ keyCode: UInt8) {
         bleQueue.async {
-            if self.carTopModeFlag {
-                if self.currentKey == keyCode {
-                    self.isFingerDown = false
-                    self.currentKey = HyundaiHHTProtocol.keyNUL
+            guard self.isFingerDown, self.currentKey == keyCode else { return }
+            self.keyRepeatTimer?.cancel()
+            self.keyRepeatTimer = nil
+            self.isRepeating = false
+            self.isFingerDown = false
+
+            if self.isSlowBoard {
+                let elapsed = Date().timeIntervalSince(self.keyDownTimestamp)
+                let remainingHold = max(0, self.carTopMinHoldSeconds - elapsed)
+                self.bleQueue.asyncAfter(deadline: .now() + remainingHold) { [weak self] in
+                    guard let self = self else { return }
+                    if !self.isFingerDown && self.currentKey == keyCode {
+                        self.currentKey = HyundaiHHTProtocol.keyNUL
+                        if self.handshakePhase == .established {
+                            self.txQueue.removeAll { $0 != Data([HyundaiHHTProtocol.keyNUL]) }
+                            self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
+                        }
+                    }
                 }
                 return
             }
 
-            guard self.isFingerDown, self.currentKey == keyCode else { return }
-            self.stopKey()
+            self.currentKey = HyundaiHHTProtocol.keyNUL
             if self.handshakePhase == .established {
                 self.txQueue.removeAll { $0 != Data([HyundaiHHTProtocol.keyNUL]) }
                 self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
             }
         }
+    }
+
+    private func writeByteDirect(_ byte: UInt8) {
+        guard handshakePhase == .established else { return }
+        enqueueWrite(byte)
     }
 
     private func sendKeyNow(_ key: UInt8) {
@@ -1402,42 +1482,11 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     func releaseAllKeys() {
         bleQueue.async {
             self.stopKey()
-            self.carTopKeyQueue.removeAll()
-            self.carTopPendingNulsRemaining = 0
             self.txQueue.removeAll()
             if self.handshakePhase == .established {
                 self.enqueueWrite(HyundaiHHTProtocol.keyNUL)
             }
         }
-    }
-
-    private func carTopProtocolTick() {
-        // Giữ phím vượt 0.20s khi hàng đợi trống thì nạp thêm 1 nhịp giữ
-        if isFingerDown && currentKey != HyundaiHHTProtocol.keyNUL,
-           Date().timeIntervalSince(keyDownTimestamp) >= tapHoldRepeatDelay,
-           carTopKeyQueue.isEmpty && carTopPendingNulsRemaining == 0 {
-            carTopKeyQueue.append(currentKey)
-        }
-
-        // Gửi NUL ngắt nhịp sau phím (tối thiểu 1-2 NUL)
-        if carTopPendingNulsRemaining > 0 {
-            carTopPendingNulsRemaining -= 1
-            enqueueWrite(HyundaiHHTProtocol.keyNUL)
-            return
-        }
-
-        // Phát phím tiếp theo trong hàng đợi
-        if let nextKey = carTopKeyQueue.first {
-            carTopKeyQueue.removeFirst()
-            carTopPendingNulsRemaining = carTopMinNulGap
-            sendKeyNow(nextKey)
-            return
-        }
-
-        if !isFingerDown {
-            currentKey = HyundaiHHTProtocol.keyNUL
-        }
-        enqueueWrite(HyundaiHHTProtocol.keyNUL)
     }
 
     private func startHeartbeat() {
@@ -1453,10 +1502,6 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     private func protocolTick() {
         guard handshakePhase == .established else { return }
-        if carTopModeFlag {
-            carTopProtocolTick()
-            return
-        }
         guard !isRepeating, Date().timeIntervalSince(lastKeyTx) >= 0.1 else { return }
         enqueueWrite(HyundaiHHTProtocol.keyNUL)
     }
@@ -1570,10 +1615,9 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         handshakeTimeoutWork = nil
         stopKey()
         autoCarTopDetected = false
+        carTopLatched = false
         manualCarTopOverride = false
-        carTopModeFlag = false
-        carTopKeyQueue.removeAll()
-        carTopPendingNulsRemaining = 0
+        isSlowBoard = false
         recentTouchTimestamps.removeAll()
         touchBurstCooldownUntil = .distantPast
         nulSinceKey = 99
