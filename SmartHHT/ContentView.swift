@@ -14,6 +14,7 @@ struct ContentView: View {
     @State private var showDeviceSheet = false
     @State private var pendingDevice: BLEDeviceItem? = nil
     @State private var isKeypadUnlocked = false
+    @State private var showKeypadOnly = false
     @State private var sharedItem: SharedMediaItem?
     @State private var flashLCD = false
     @State private var selectedSignal: SelectedIOSignal?
@@ -116,6 +117,9 @@ struct ContentView: View {
         .background(Color(red: 0.12, green: 0.13, blue: 0.15).ignoresSafeArea())
         .sheet(isPresented: $showDeviceSheet) {
             devicePickerSheet
+        }
+        .fullScreenCover(isPresented: $showKeypadOnly) {
+            KeypadOnlyView()
         }
         .sheet(item: $sharedItem) { media in
             ShareSheetView(item: media.item)
@@ -787,14 +791,19 @@ private var settingsMenu: some View {
         isConnected: ble.isConnected,
         isRecording: recorder.isRecording,
         isKeypadUnlocked: isKeypadUnlocked,
-        txMonitorEnabled: ble.txMonitorEnabled,       
+        txMonitorEnabled: ble.txMonitorEnabled,
+        keypadOnlyMode: showKeypadOnly,
         doorSimMode: doorSimMode,
         languageRaw: languageRaw,
         onScan: toggleScan,
         onCapture: captureScreen,
         onRecord: toggleRecording,
         onKeypadLock: toggleKeypadLock,
-        onTxMonitor: { ble.setTxMonitor($0) },       
+        onKeypadOnly: {
+            ble.releaseAllKeys()
+            showKeypadOnly = true
+        },
+        onTxMonitor: { ble.setTxMonitor($0) },
         onDoorSimMode: { doorSimMode = $0 },
         onLanguage: { languageRaw = $0 }
     )
@@ -1056,9 +1065,6 @@ onPressUp: { ble.touchUpHHTKey(HyundaiHHTProtocol.keyENT) }
 }
 .padding(.horizontal, 12)
 .padding(.bottom, 10)
-.onDisappear {
-    ble.releaseAllKeys()
-}
 }
 // Hiển thị nút chọn Board ngay bên dưới thiết bị để tránh lỗi kẹt giao diện SwiftUI
 private var devicePickerSheet: some View {
@@ -1156,14 +1162,16 @@ struct SettingsMenuView: View, Equatable {
     let isConnected: Bool
     let isRecording: Bool
     let isKeypadUnlocked: Bool
-    let txMonitorEnabled: Bool  
+    let txMonitorEnabled: Bool
+    let keypadOnlyMode: Bool
     let doorSimMode: String
     let languageRaw: String
     let onScan: () -> Void
     let onCapture: () -> Void
     let onRecord: () -> Void
     let onKeypadLock: () -> Void
-    let onTxMonitor: (Bool) -> Void    
+    let onKeypadOnly: () -> Void
+    let onTxMonitor: (Bool) -> Void
     let onDoorSimMode: (String) -> Void
     let onLanguage: (String) -> Void
 
@@ -1171,7 +1179,8 @@ struct SettingsMenuView: View, Equatable {
         a.isConnected == b.isConnected &&
         a.isRecording == b.isRecording &&
         a.isKeypadUnlocked == b.isKeypadUnlocked &&
-        a.txMonitorEnabled == b.txMonitorEnabled &&        
+        a.txMonitorEnabled == b.txMonitorEnabled &&
+        a.keypadOnlyMode == b.keypadOnlyMode &&
         a.doorSimMode == b.doorSimMode &&
         a.languageRaw == b.languageRaw
     }
@@ -1194,6 +1203,10 @@ struct SettingsMenuView: View, Equatable {
             Button(action: onKeypadLock) {
                 Label(isKeypadUnlocked ? tr("Khóa phím", "Lock keypad") : tr("Mở khóa phím", "Unlock keypad"),
                       systemImage: isKeypadUnlocked ? "lock.fill" : "lock.open.fill")
+            }
+            Button(action: onKeypadOnly) {
+                Label(tr("Chế độ Keypad Only", "Keypad Only mode"),
+                      systemImage: "keyboard")
             }
             Toggle(isOn: Binding(get: { txMonitorEnabled }, set: { onTxMonitor($0) })) {
                 Label(tr("Theo dõi byte gửi/nhận", "Byte monitor (TX/RX)"), systemImage: "list.bullet.rectangle")
