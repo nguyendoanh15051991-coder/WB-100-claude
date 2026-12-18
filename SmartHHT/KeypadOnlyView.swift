@@ -228,15 +228,27 @@ private final class MiniKeypadBLE: NSObject, ObservableObject, CBCentralManagerD
         }
     }
 
+    private var activeKeyCode: UInt8? = nil
+    private var pressSeq: Int = 0
+
     func pressDown(_ key: UInt8) {
         bleQueue.async {
             guard self.handshake == .ready, self.writeChar != nil else { return }
+            if let current = self.activeKeyCode, current != key {
+                self.keyRepeat?.cancel()
+                self.keyRepeat = nil
+                self.enqueue(Data([HHTProto.keyNUL]))
+            }
+            self.pressSeq += 1
+            let seq = self.pressSeq
+            self.activeKeyCode = key
             self.enqueue(Data([key]))
             self.keyRepeat?.cancel()
             let t = DispatchSource.makeTimerSource(queue: self.bleQueue)
             t.schedule(deadline: .now() + 0.45, repeating: 0.25)
             t.setEventHandler { [weak self] in
-                guard let self = self, self.handshake == .ready else { return }
+                guard let self = self, self.handshake == .ready,
+                      self.pressSeq == seq, self.activeKeyCode == key else { return }
                 self.enqueue(Data([key]))
             }
             t.resume()
@@ -244,8 +256,11 @@ private final class MiniKeypadBLE: NSObject, ObservableObject, CBCentralManagerD
         }
     }
 
-    func pressUp() {
+    func pressUp(_ key: UInt8? = nil) {
         bleQueue.async {
+            if let k = key, let current = self.activeKeyCode, current != k { return }
+            self.pressSeq += 1
+            self.activeKeyCode = nil
             self.keyRepeat?.cancel()
             self.keyRepeat = nil
             if self.handshake == .ready {
@@ -278,7 +293,7 @@ private final class MiniKeypadBLE: NSObject, ObservableObject, CBCentralManagerD
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         screen = Array(repeating: Array(repeating: " ", count: HHTProto.cols), count: HHTProto.rows)
-        caretX = 0; caretY = 0
+        caretX = 0; caretY = 0; lineOverflowed = false
         DispatchQueue.main.async {
             self.isConnected = true
             self.statusText = peripheral.name ?? "BLE"
@@ -371,6 +386,8 @@ private final class MiniKeypadBLE: NSObject, ObservableObject, CBCentralManagerD
         heartbeat = t
     }
 
+    private var lineOverflowed = false
+
     private func parseLCD(_ data: Data) {
         var changed = false
         for b in data {
@@ -378,9 +395,15 @@ private final class MiniKeypadBLE: NSObject, ObservableObject, CBCentralManagerD
                 if let idx = HHTProto.positionTable.firstIndex(of: b & 0x7F) {
                     caretY = idx / HHTProto.cols
                     caretX = idx % HHTProto.cols
+                    lineOverflowed = false
                 }
+                // Byte >= 0x80 không khớp bảng DDRAM: bỏ qua để tránh làm lệch hàng
             } else {
-                if caretX >= HHTProto.cols { caretX = 0; caretY = (caretY + 1) % HHTProto.rows }
+                if lineOverflowed || caretX >= HHTProto.cols {
+                    // Cấm wrap mù sang hàng kế tiếp khi thiếu byte địa chỉ mới
+                    lineOverflowed = true
+                    continue
+                }
                 if caretY < HHTProto.rows && caretX < HHTProto.cols {
                     let ch = HHTProto.decodeByte(b)
                     if screen[caretY][caretX] != ch {
@@ -393,7 +416,7 @@ private final class MiniKeypadBLE: NSObject, ObservableObject, CBCentralManagerD
         }
         if changed && !flushScheduled {
             flushScheduled = true
-            bleQueue.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+            bleQueue.asyncAfter(deadline: .now() + 0.035) { [weak self] in
                 guard let self = self else { return }
                 self.flushScheduled = false
                 let snapshot = self.screen.map { String($0) }
@@ -439,6 +462,8 @@ private final class MiniKeypadBLE: NSObject, ObservableObject, CBCentralManagerD
     private func stopLoops() {
         heartbeat?.cancel(); heartbeat = nil
         keyRepeat?.cancel(); keyRepeat = nil
+        activeKeyCode = nil
+        pressSeq += 1
     }
 }
 
@@ -447,6 +472,7 @@ struct KeypadOnlyView: View {
     @StateObject private var ble = MiniKeypadBLE()
     @State private var showPicker = false
     @State private var unlocked = false
+    @State private var activeKey: UInt8? = nil
 
     var body: some View {
         VStack(spacing: 14) {
@@ -454,9 +480,9 @@ struct KeypadOnlyView: View {
                 Circle().fill(ble.isConnected ? Color.green : Color.red).frame(width: 9, height: 9)
                 Text(ble.statusText).font(.headline).foregroundColor(.white)
                 Spacer()
-                Button(unlocked ? "Lock" : "Unlock") { unlocked.toggle(); if !unlocked { ble.pressUp() } }
+                Button(unlocked ? "Lock" : "Unlock") { unlocked.toggle(); if !unlocked { activeKey = nil; ble.pressUp() } }
                     .buttonStyle(.bordered)
-                Button("Close") { ble.disconnect(); dismiss() }
+                Button("Close") { activeKey = nil; ble.disconnect(); dismiss() }
                     .buttonStyle(.bordered)
                 Button(ble.isConnected ? "Disconnect" : "Scan") {
                     if ble.isConnected { ble.disconnect() } else { ble.scan(); showPicker = true }
@@ -510,20 +536,37 @@ struct KeypadOnlyView: View {
     }
 
     private func keyBtn(_ title: String, _ code: UInt8, _ color: Color) -> some View {
-        Button(action: {}) {
-            Text(title)
-                .font(.headline.bold())
-                .frame(maxWidth: .infinity)
-                .frame(height: 62)
-                .background(color.opacity(unlocked ? 0.9 : 0.35))
-                .foregroundColor(.white)
-                .cornerRadius(12)
-        }
-        .disabled(!unlocked)
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in if unlocked { ble.pressDown(code) } }
-                .onEnded { _ in ble.pressUp() }
-        )
+        let isActive = (activeKey == code)
+        let isBlocked = (activeKey != nil && activeKey != code)
+        let enabled = unlocked && !isBlocked
+        return Text(title)
+            .font(.headline.bold())
+            .frame(maxWidth: .infinity)
+            .frame(height: 62)
+            .background(color.opacity(enabled ? (isActive ? 1.0 : 0.9) : 0.35))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(Color.white.opacity(isActive ? 0.95 : 0), lineWidth: 2)
+            )
+            .foregroundColor(.white)
+            .cornerRadius(12)
+            .contentShape(Rectangle())
+            .opacity(enabled ? 1.0 : 0.65)
+            .gesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                    .onChanged { _ in
+                        guard unlocked else { return }
+                        if activeKey == nil {
+                            activeKey = code
+                            ble.pressDown(code)
+                        }
+                    }
+                    .onEnded { _ in
+                        if activeKey == code {
+                            activeKey = nil
+                            ble.pressUp(code)
+                        }
+                    }
+            )
     }
 }
