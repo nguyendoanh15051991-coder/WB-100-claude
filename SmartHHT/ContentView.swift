@@ -119,7 +119,7 @@ struct ContentView: View {
             devicePickerSheet
         }
         .fullScreenCover(isPresented: $showKeypadOnly) {
-            KeypadOnlyView()
+            KeypadOnlyView(ble: ble)
         }
         .sheet(item: $sharedItem) { media in
             ShareSheetView(item: media.item)

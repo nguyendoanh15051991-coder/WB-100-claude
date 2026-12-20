@@ -28,12 +28,11 @@ struct HyundaiHHTProtocol {
     static let bt24AltReadChar  = CBUUID(string: "FFF1")
     static let bt24AltWriteChar = CBUUID(string: "FFF2")
     
-    static let rn4870Service    = CBUUID(string: "49535343-FE7D-4AE5-8FA9-9FAFD205E455")
-    static let rn4870Char       = CBUUID(string: "49535343-1E4D-4BD9-BA61-23C647249616")
-    
-    static let nrfService       = CBUUID(string: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
-    static let nrfWriteChar     = CBUUID(string: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
-    static let nrfReadChar      = CBUUID(string: "6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
+    // MCU nRF52840 (module riêng): MCU giữ UART với tủ, chỉ gửi khung LCD 84 byte; app gửi sự kiện nhấn/nhả phím
+    static let mcuService       = CBUUID(string: "7A1C0001-5B6E-4C3D-9E2A-1F0B8D4C6A01")
+    static let mcuLcdChar       = CBUUID(string: "7A1C0002-5B6E-4C3D-9E2A-1F0B8D4C6A01")   // Notify + Read, 84 byte
+    static let mcuKeyChar       = CBUUID(string: "7A1C0003-5B6E-4C3D-9E2A-1F0B8D4C6A01")   // Write, 1 byte (0 = nhả)
+    static let mcuCtrlChar      = CBUUID(string: "7A1C0004-5B6E-4C3D-9E2A-1F0B8D4C6A01")   // Notify + Write, 20 byte thống kê
     
     static let keyNUL: UInt8 = 0x00
     static let keyESC: UInt8 = 0x01

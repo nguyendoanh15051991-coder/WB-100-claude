@@ -73,10 +73,16 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private let keySendDelay: TimeInterval = 0.04
     private let keyMinHold: TimeInterval = 0.12
     private let keyRepeatSafetyLimit: TimeInterval = 3.0
-    private let heartbeatNULInterval: TimeInterval = 0.09
+    private let heartbeatNULInterval: TimeInterval = 0.1
+    private let heartbeatMinGap: TimeInterval = 0.08     // biên chống lỡ nhịp của timer 0.1 s
 
     func setManualCarTopMode(_ enabled: Bool) {
         updateUI { self.carTopMode = enabled }
+    }
+
+    // Keypad Only: chỉ hiện LCD, không quét lỗi / thông số / mô phỏng cửa
+    func setLiteMode(_ on: Bool) {
+        bleQueue.async { self.liteMode = on }
     }
 
     private func syncCarTopModeFromLCD(lines: [String]) {
@@ -127,11 +133,8 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var rawByteRow0: [UInt8] = Array(repeating: 0x20, count: HyundaiHHTProtocol.lcdCols)
     private var caretX: Int = 0
     private var caretY: Int = 0
-    // Bộ chống mất mảnh dữ liệu (module chính hãng HE-BLE-HHT đẩy luồng LCD theo từng mảnh ~16 byte và hay rơi mảnh).
-    // Đã tắt gapGuardEnabled mặc định để tránh nuốt ký tự khi gói tin bị cắt giữa dòng không có byte địa chỉ 0x80+.
-    private let gapGuardEnabled = false
-    private var runOpen = false                 // đang có dòng dở (đã nhận byte địa chỉ, chưa tới cuối dòng)
-    private var runPending: [UInt8] = []        // ký tự ở gói sau, chờ kiểm chứng
+    // Parser theo luật Android: chưa có địa chỉ hợp lệ thì bỏ ký tự
+    private var caretValid = false
     private var clearErrorWork: DispatchWorkItem?
     private var flushScheduled = false
     private var isStreaming = false
@@ -143,6 +146,15 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var connectedPeripheral: CBPeripheral?
     private var writeCharacteristic: CBCharacteristic?
     private var readCharacteristic: CBCharacteristic?
+    // ===== Chế độ MCU (nRF52840 giữ UART với tủ, chỉ gửi khung LCD 84 byte lên app) =====
+    private var isMcuMode = false
+    private var mcuLcdChar: CBCharacteristic?
+    private var mcuKeyChar: CBCharacteristic?
+    private var mcuCtrlChar: CBCharacteristic?
+    private var mcuTxQueue: [UInt8] = []
+    private var mcuFirstFrame = true
+    private var mcuStatsText = ""
+    private var liteMode = false
     private var heartbeatTimer: DispatchSourceTimer?
     private var rssiTimer: DispatchSourceTimer?
     private var currentKey: UInt8 = HyundaiHHTProtocol.keyNUL
@@ -249,6 +261,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             lines.append(contentsOf: self.txMonitorBuffer)
             lines.append("TX NUL x" + String(self.txMonitorNulCount))
             lines.append(contentsOf: self.rxMonitorBuffer)
+            if !self.mcuStatsText.isEmpty { lines.append(self.mcuStatsText) }
             let low = self.txMonitorLowRx.keys.sorted().map { String(format: "%02X", $0) + "x" + String(self.txMonitorLowRx[$0] ?? 0) }.joined(separator: " ")
             lines.append("RX<0x20: " + (low.isEmpty ? "-" : low) + "  | RX tổng " + String(self.rxMonitorTotal) + "B")
             DispatchQueue.main.async { self.txMonitorLines = lines }
@@ -438,10 +451,9 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         peripheral.readRSSI()
         self.startRSSITimer()
         peripheral.discoverServices([
+            HyundaiHHTProtocol.mcuService,
             HyundaiHHTProtocol.hm10Service,
-            HyundaiHHTProtocol.bt24AltService,
-            HyundaiHHTProtocol.rn4870Service,
-            HyundaiHHTProtocol.nrfService
+            HyundaiHHTProtocol.bt24AltService
         ])
         armConnectionTimeout(5, reason: "No BLE service")
     }
@@ -531,10 +543,10 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
                 peripheral.discoverCharacteristics([HyundaiHHTProtocol.hm10Char], for: service)
             } else if service.uuid == HyundaiHHTProtocol.bt24AltService {
                 peripheral.discoverCharacteristics([HyundaiHHTProtocol.bt24AltReadChar, HyundaiHHTProtocol.bt24AltWriteChar], for: service)
-            } else if service.uuid == HyundaiHHTProtocol.rn4870Service {
-                peripheral.discoverCharacteristics([HyundaiHHTProtocol.rn4870Char], for: service)
-            } else if service.uuid == HyundaiHHTProtocol.nrfService {
-                peripheral.discoverCharacteristics([HyundaiHHTProtocol.nrfWriteChar, HyundaiHHTProtocol.nrfReadChar], for: service)
+            } else if service.uuid == HyundaiHHTProtocol.mcuService {
+                peripheral.discoverCharacteristics([HyundaiHHTProtocol.mcuLcdChar,
+                                                    HyundaiHHTProtocol.mcuKeyChar,
+                                                    HyundaiHHTProtocol.mcuCtrlChar], for: service)
             }
         }
     }
@@ -546,13 +558,25 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         }
         guard let characteristics = service.characteristics else { return }
         for char in characteristics {
-            if char.uuid == HyundaiHHTProtocol.hm10Char || char.uuid == HyundaiHHTProtocol.rn4870Char {
+            if char.uuid == HyundaiHHTProtocol.mcuLcdChar {
+                self.isMcuMode = true
+                self.mcuLcdChar = char
+                self.readCharacteristic = char
+                peripheral.setNotifyValue(true, for: char)
+            } else if char.uuid == HyundaiHHTProtocol.mcuKeyChar {
+                self.isMcuMode = true
+                self.mcuKeyChar = char
+                self.writeCharacteristic = char
+            } else if char.uuid == HyundaiHHTProtocol.mcuCtrlChar {
+                self.mcuCtrlChar = char
+                peripheral.setNotifyValue(true, for: char)
+            } else if char.uuid == HyundaiHHTProtocol.hm10Char {
                 self.writeCharacteristic = char
                 self.readCharacteristic = char
                 peripheral.setNotifyValue(true, for: char)
-            } else if char.uuid == HyundaiHHTProtocol.bt24AltWriteChar || char.uuid == HyundaiHHTProtocol.nrfWriteChar {
+            } else if char.uuid == HyundaiHHTProtocol.bt24AltWriteChar {
                 self.writeCharacteristic = char
-            } else if char.uuid == HyundaiHHTProtocol.bt24AltReadChar || char.uuid == HyundaiHHTProtocol.nrfReadChar {
+            } else if char.uuid == HyundaiHHTProtocol.bt24AltReadChar {
                 self.readCharacteristic = char
                 peripheral.setNotifyValue(true, for: char)
             }
@@ -560,12 +584,147 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        if isMcuMode {
+            guard characteristic.uuid == HyundaiHHTProtocol.mcuLcdChar else { return }
+            if error != nil {
+                failConnection("Notify error")
+                return
+            }
+            if characteristic.isNotifying, mcuKeyChar != nil, handshakePhase == .idle {
+                startMcuSession()
+            }
+            return
+        }
         guard characteristic.uuid == self.readCharacteristic?.uuid else { return }
         if (characteristic.isNotifying || error != nil),
            self.writeCharacteristic != nil,
            self.handshakePhase == .idle {
             self.startHyundaiHandshake()
         }
+    }
+
+    // MARK: - Chế độ MCU (nRF52840)
+    // MCU lo toàn bộ: nhịp NUL 100 ms, phím, lặp phím, tự nhả. App chỉ gửi sự kiện nhấn (mã phím) / nhả (0x00)
+    // và nhận khung LCD hoàn chỉnh 84 byte = 4 x [địa chỉ + 20 ký tự]. Không bắt tay, không heartbeat.
+    private func startMcuSession() {
+        guard isStreaming, mcuKeyChar != nil, handshakePhase == .idle else { return }
+        connectionTimeoutWork?.cancel()
+        connectionTimeoutWork = nil
+        handshakeGen += 1
+        handshakeNoEcho = false
+        if txMonitorFlag {
+            txMonitorBuffer.removeAll(); rxMonitorBuffer.removeAll()
+            txMonitorNulCount = 0; rxMonitorTotal = 0; txMonitorLowRx.removeAll()
+        }
+        handshakePhase = .established
+        mcuFirstFrame = true
+        nulSinceKey = 99
+        let blank = String(repeating: " ", count: HyundaiHHTProtocol.lcdCols)
+        setLCD(l1: "CONNECTED TO MCU    ", l2: "WAITING LCD DATA... ", l3: blank, l4: blank)
+        recordNote("MCU MODE: không bắt tay, MCU giữ nhịp")
+        if let ctrl = mcuCtrlChar {
+            connectedPeripheral?.writeValue(Data([0x02]), for: ctrl, type: .withResponse)   // xin khung LCD đầy đủ ngay
+        }
+    }
+
+    private func handleMcuFrame(_ data: Data) {
+        let cols = HyundaiHHTProtocol.lcdCols
+        let rowLen = cols + 1
+        guard data.count >= rowLen, data.count % rowLen == 0 else { return }
+        let bytes = [UInt8](data)
+        var changed = mcuFirstFrame
+        mcuFirstFrame = false
+        var offset = 0
+        while offset + rowLen <= bytes.count {
+            if let cell = HyundaiHHTProtocol.lcdCellIndex(forAddressByte: bytes[offset]), cell % cols == 0 {
+                let row = cell / cols
+                for col in 0..<cols {
+                    let b = bytes[offset + 1 + col]
+                    if row == 0 {
+                        rawByteRow0.setItem(at: col, value: b)
+                    }
+                    let ch = HyundaiHHTProtocol.decodeHHTByte(b)
+                    if var line = screenBuffer.item(at: row), line.item(at: col) != ch {
+                        line.setItem(at: col, value: ch)
+                        screenBuffer.setItem(at: row, value: line)
+                        changed = true
+                    }
+                }
+            }
+            offset += rowLen
+        }
+        if changed {
+            scheduleLCDFlush()
+        }
+    }
+
+    private func handleMcuCtrl(_ data: Data) {
+        let b = [UInt8](data)
+        guard b.count >= 20 else { return }
+        func u16(_ i: Int) -> Int { return Int(b[i]) | (Int(b[i + 1]) << 8) }
+        func u32(_ i: Int) -> Int { return u16(i) | (u16(i + 2) << 16) }
+        let cabinetLive = (b[1] & 0x02) != 0
+        var t = "MCU rx=" + String(u32(2))
+        t += " frm=" + String(u32(6))
+        t += " drop=" + String(u16(10))
+        t += " bad=" + String(u16(12))
+        t += " mtu=" + String(u16(14))
+        t += " key=" + String(u16(16)) + "/" + String(u16(18))
+        t += cabinetLive ? " cab=ON" : " cab=OFF"
+        mcuStatsText = t
+        scheduleTxMonitorFlush()
+    }
+
+    private func mcuTouchDown(_ key: UInt8) {
+        isFingerDown = true
+        currentKey = key
+        keyDownTimestamp = Date()
+        mcuQueueKey(key)
+    }
+
+    private func mcuTouchUp(_ key: UInt8) {
+        guard isFingerDown, currentKey == key else { return }
+        isFingerDown = false
+        currentKey = HyundaiHHTProtocol.keyNUL
+        mcuQueueKey(HyundaiHHTProtocol.keyNUL)
+    }
+
+    private func mcuQueueKey(_ value: UInt8) {
+        if mcuTxQueue.count >= 16 { mcuTxQueue.removeFirst() }
+        mcuTxQueue.append(value)
+        mcuPump()
+    }
+
+    private func mcuPump() {
+        guard isMcuMode, let peripheral = connectedPeripheral, let char = mcuKeyChar else { return }
+        let noResponse = char.properties.contains(.writeWithoutResponse)
+        while !mcuTxQueue.isEmpty {
+            if noResponse && !peripheral.canSendWriteWithoutResponse {
+                if !pumpRetryScheduled {
+                    pumpRetryScheduled = true
+                    bleQueue.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+                        guard let self = self else { return }
+                        self.pumpRetryScheduled = false
+                        self.mcuPump()
+                    }
+                }
+                return
+            }
+            let value = mcuTxQueue.removeFirst()
+            let packet = Data([value])
+            recordTX(packet)
+            peripheral.writeValue(packet, for: char, type: noResponse ? .withoutResponse : .withResponse)
+        }
+    }
+
+    private func resetMcuLink() {
+        isMcuMode = false
+        mcuLcdChar = nil
+        mcuKeyChar = nil
+        mcuCtrlChar = nil
+        mcuTxQueue.removeAll()
+        mcuFirstFrame = true
+        mcuStatsText = ""
     }
 
     private func startHyundaiHandshake() {
@@ -691,6 +850,15 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard let data = characteristic.value, !data.isEmpty else { return }
+        if isMcuMode {
+            if characteristic.uuid == HyundaiHHTProtocol.mcuLcdChar {
+                recordRXPacket(data, established: true)
+                handleMcuFrame(data)
+            } else if characteristic.uuid == HyundaiHHTProtocol.mcuCtrlChar {
+                handleMcuCtrl(data)
+            }
+            return
+        }
         self.recordRXPacket(data, established: self.handshakePhase == .established)
         if self.handshakePhase != .established {
             self.handleHandshakeRX(data)
@@ -704,77 +872,40 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         self.pumpWrites()
     }
 
+    // Parser theo luật app Android (hàm Y(int)): byte >= 0x80 là địa chỉ; NUL bỏ qua (không vẽ, không dịch);
+    // chưa có địa chỉ hợp lệ thì bỏ ký tự; vượt cột 20 thì bỏ (không xuống dòng).
     private func parseHyundaiStream(_ data: Data) {
         var isUpdated = false
-        var anchored = false
         let cols = HyundaiHHTProtocol.lcdCols
         for byte in data {
             recordRXLow(byte)
             if (byte & 0x80) == 0x80 {
-                if gapGuardEnabled, runOpen, !runPending.isEmpty {
-                    if commitPendingRun() { isUpdated = true }
+                if let cell = HyundaiHHTProtocol.lcdCellIndex(forAddressByte: byte) {
+                    caretY = cell / cols
+                    caretX = cell % cols
+                    caretValid = true
+                } else {
+                    caretValid = false
                 }
-                runPending.removeAll()
-                let posValue = byte & 0x7F
-                if let tableIndex = HyundaiHHTProtocol.positionTable.firstIndex(of: posValue) {
-                    caretY = tableIndex / HyundaiHHTProtocol.lcdCols
-                    caretX = tableIndex % HyundaiHHTProtocol.lcdCols
-                }
-                anchored = true
-                runOpen = true
-            } else if gapGuardEnabled && !anchored {
-                guard runOpen else { continue }
-                runPending.append(byte)
-                if caretX + runPending.count > cols {
-                    runPending.removeAll()
-                    runOpen = false
-                }
-            } else {
-                if caretX >= cols {
-                    caretX = 0
-                    caretY = (caretY + 1) % HyundaiHHTProtocol.lcdRows
-                }
-                if caretY < HyundaiHHTProtocol.lcdRows && caretX < cols {
-                    if caretY == 0 {
-                        rawByteRow0.setItem(at: caretX, value: byte)
-                    }
-                    let char = HyundaiHHTProtocol.decodeHHTByte(byte)
-                    if var row = screenBuffer.item(at: caretY), row.item(at: caretX) != char {
-                        row.setItem(at: caretX, value: char)
-                        screenBuffer.setItem(at: caretY, value: row)
-                        isUpdated = true
-                    }
-                    caretX += 1
-                }
-                runOpen = caretX < cols
+                continue
             }
+            if byte == 0 || !caretValid { continue }
+            if caretX < cols && caretY < HyundaiHHTProtocol.lcdRows {
+                if caretY == 0 {
+                    rawByteRow0.setItem(at: caretX, value: byte)
+                }
+                let char = HyundaiHHTProtocol.decodeHHTByte(byte)
+                if var row = screenBuffer.item(at: caretY), row.item(at: caretX) != char {
+                    row.setItem(at: caretX, value: char)
+                    screenBuffer.setItem(at: caretY, value: row)
+                    isUpdated = true
+                }
+            }
+            caretX += 1
         }
         if isUpdated {
             scheduleLCDFlush()
         }
-    }
-
-    @discardableResult
-    private func commitPendingRun() -> Bool {
-        defer { runPending.removeAll() }
-        let cols = HyundaiHHTProtocol.lcdCols
-        guard caretY < HyundaiHHTProtocol.lcdRows,
-              caretX + runPending.count == cols else { return false }
-        var changed = false
-        for byte in runPending {
-            if caretY == 0 {
-                rawByteRow0.setItem(at: caretX, value: byte)
-            }
-            let char = HyundaiHHTProtocol.decodeHHTByte(byte)
-            if var row = screenBuffer.item(at: caretY), row.item(at: caretX) != char {
-                row.setItem(at: caretX, value: char)
-                screenBuffer.setItem(at: caretY, value: row)
-                changed = true
-            }
-            caretX += 1
-        }
-        runOpen = false
-        return changed
     }
 
     private func scheduleLCDFlush() {
@@ -816,6 +947,10 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         let l3 = String(screenBuffer.item(at: 2) ?? [])
         let l4 = String(screenBuffer.item(at: 3) ?? [])
 
+        if liteMode {
+            publishLCD([l1, l2, l3, l4])
+            return
+        }
         syncCarTopModeFromLCD(lines: [l1, l2, l3, l4])
         syncDoorZoneFromLCD(row0Bytes: rawByteRow0, line1: l1)
         extractElevatorSpecs(line3: l3, line4: l4)
@@ -1265,8 +1400,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         rawByteRow0 = Array(repeating: 0x20, count: HyundaiHHTProtocol.lcdCols)
         caretX = 0
         caretY = 0
-        runOpen = false
-        runPending.removeAll()
+        caretValid = false
     }
 
     // MARK: - Điều khiển phím (Ngưỡng 0.45s + Ép gửi NUL dứt khoát khi nhả phím)
@@ -1282,9 +1416,14 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             recentTouchTimestamps.removeAll()
             touchBurstCooldownUntil = now.addingTimeInterval(touchBurstCooldownDuration)
             stopKey()
-            txQueue.removeAll()
-            if handshakePhase == .established {
-                queueDefiniteNUL()
+            if isMcuMode {
+                mcuTxQueue.removeAll()
+                mcuQueueKey(HyundaiHHTProtocol.keyNUL)
+            } else {
+                txQueue.removeAll()
+                if handshakePhase == .established {
+                    queueDefiniteNUL()
+                }
             }
             recordNote("TOUCH BURST GUARD: PAUSE 0.6s")
             return true
@@ -1298,6 +1437,10 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         bleQueue.async {
             guard self.writeCharacteristic != nil, self.handshakePhase == .established else { return }
             guard !self.registerTouchAndCheckBurst() else { return }
+            if self.isMcuMode {
+                self.mcuTouchDown(keyCode)
+                return
+            }
 
             self.pendingReleaseWorkItem?.cancel()
             self.pendingReleaseWorkItem = nil
@@ -1326,6 +1469,10 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     func touchUpHHTKey(_ keyCode: UInt8) {
         bleQueue.async {
+            if self.isMcuMode {
+                self.mcuTouchUp(keyCode)
+                return
+            }
             guard self.isFingerDown, self.currentKey == keyCode else { return }
             self.isFingerDown = false
             self.keyRepeatTimer?.cancel()
@@ -1337,6 +1484,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             let work = DispatchWorkItem { [weak self] in
                 guard let self = self, self.keyPressSeq == seq, !self.isFingerDown,
                       self.currentKey == keyCode else { return }
+                self.pendingReleaseWorkItem = nil   // trước đây quên xóa -> nhịp NUL chết sau lần nhả phím đầu tiên
                 self.currentKey = HyundaiHHTProtocol.keyNUL
                 if self.handshakePhase == .established {
                     self.txQueue.removeAll { $0 != Data([HyundaiHHTProtocol.keyNUL]) }
@@ -1386,6 +1534,13 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     func releaseAllKeys() {
         bleQueue.async {
             self.stopKey()
+            if self.isMcuMode {
+                self.mcuTxQueue.removeAll()
+                if self.handshakePhase == .established {
+                    self.mcuQueueKey(HyundaiHHTProtocol.keyNUL)
+                }
+                return
+            }
             self.txQueue.removeAll()
             if self.handshakePhase == .established {
                 self.queueDefiniteNUL()
@@ -1413,10 +1568,10 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     private func protocolTick() {
         guard handshakePhase == .established else { return }
-        guard !isFingerDown, pendingReleaseWorkItem == nil, !isRepeating,
+        guard !isFingerDown, !isRepeating,
               currentKey == HyundaiHHTProtocol.keyNUL else { return }
-        guard Date().timeIntervalSince(lastTxTimestamp) >= heartbeatNULInterval,
-              Date().timeIntervalSince(lastKeyTx) >= heartbeatNULInterval else { return }
+        guard Date().timeIntervalSince(lastTxTimestamp) >= heartbeatMinGap,
+              Date().timeIntervalSince(lastKeyTx) >= heartbeatMinGap else { return }
         enqueueWrite(HyundaiHHTProtocol.keyNUL)
     }
 
@@ -1502,7 +1657,11 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     }
 
     func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
-        pumpWrites()
+        if isMcuMode {
+            mcuPump()
+        } else {
+            pumpWrites()
+        }
     }
 
     private func startRSSITimer() {
@@ -1530,6 +1689,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         stopKey()
         recentTouchTimestamps.removeAll()
         touchBurstCooldownUntil = .distantPast
+        resetMcuLink()
         nulSinceKey = 99
         txQueue.removeAll()
         writeInFlight = false
