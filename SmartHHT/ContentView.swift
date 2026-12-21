@@ -538,18 +538,13 @@ struct ContentView: View {
             .background(Color.white.opacity(0.07))
             .cornerRadius(6)
 
-            // Hai hàng cố định (không cuộn ngang) để các ô tích luôn thấy đủ, kể cả khi chưa kết nối BLE
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    historyModeToggle
-                    inverterModeToggle
-                    Spacer(minLength: 0)
-                }
-                HStack(spacing: 6) {
-                    ctcFaultModeButton
-                    Spacer(minLength: 0)
-                    cabinetSelectorControl
-                }
+            // 1 hàng cố định (không cuộn ngang)
+            HStack(spacing: 6) {
+                historyModeToggle
+                inverterModeToggle
+                ctcFaultModeButton
+                Spacer(minLength: 0)
+                cabinetSelectorControl
             }
         }
     }
@@ -557,7 +552,7 @@ struct ContentView: View {
     // Cỡ chữ của các ô tích: không phóng to theo textScale để khỏi tràn ngang
     private var chipScale: CGFloat { min(textScale, 1.1) }
 
-    private func modeToggleChip(
+    private func modeSelectButton(
         title: String,
         isOn: Binding<Bool>,
         activeColor: Color = .yellow,
@@ -569,39 +564,28 @@ struct ContentView: View {
             isOn.wrappedValue.toggle()
             onChanged?()
         }) {
-            HStack(spacing: 6) {
-                Text(title)
-                    .font(.system(size: 10.5 * chipScale, weight: .bold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                ZStack(alignment: active ? .trailing : .leading) {
-                    Capsule()
-                        .fill(active ? Color.black.opacity(0.25) : Color.white.opacity(0.22))
-                        .frame(width: 28, height: 16)
-                    Circle()
-                        .fill(active ? Color.black : Color.white)
-                        .frame(width: 12, height: 12)
-                        .padding(.horizontal, 2)
-                }
-            }
-            .foregroundColor(active ? .black : .white.opacity(0.92))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(active ? activeColor : Color.white.opacity(0.14))
-            .cornerRadius(6)
+            Text(title)
+                .font(.system(size: 10.5 * chipScale, weight: .bold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+                .foregroundColor(active ? .black : .white.opacity(0.92))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(active ? activeColor : Color.white.opacity(0.14))
+                .cornerRadius(6)
         }
     }
 
     private var historyModeToggle: some View {
-        modeToggleChip(
+        modeSelectButton(
             title: "Fault History",
             isOn: Binding(get: { ble.historyLine3Only }, set: { ble.historyLine3Only = $0 })
         )
     }
 
     private var inverterModeToggle: some View {
-        let label = ble.inverterErrorMode ? "Inverter Error (\(ble.cabinetType.rawValue))" : "Inverter Error"
-        return modeToggleChip(
+        let label = ble.inverterErrorMode ? "INV (\(ble.cabinetType.rawValue))" : "Inverter Error"
+        return modeSelectButton(
             title: label,
             isOn: Binding(get: { ble.inverterErrorMode }, set: { ble.inverterErrorMode = $0 })
         )
@@ -706,7 +690,7 @@ struct ContentView: View {
                         .font(.system(size: 10.5 * textScale, weight: .bold))
                         .foregroundColor(.green)
                     Text(err.checkPoints)
-                        .font(.system(size: 10.5 * textScale))
+                        .font(.system(size: 10 * textScale))
                         .foregroundColor(.white.opacity(0.92))
                 }
             }
@@ -722,7 +706,7 @@ struct ContentView: View {
                         .font(.system(size: 10.5 * textScale, weight: .bold))
                         .foregroundColor(.cyan)
                     Text(inv.description(lang))
-                        .font(.system(size: 10.5 * textScale))
+                        .font(.system(size: 10 * textScale))
                         .foregroundColor(.white.opacity(0.92))
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -732,7 +716,7 @@ struct ContentView: View {
                     .font(.system(size: 10.5 * textScale, weight: .bold))
                     .foregroundColor(.green)
                 Text(inv.checkPoints(lang))
-                    .font(.system(size: 10.5 * textScale))
+                    .font(.system(size: 10 * textScale))
                     .foregroundColor(.white.opacity(0.92))
                     .fixedSize(horizontal: false, vertical: true)
             }
