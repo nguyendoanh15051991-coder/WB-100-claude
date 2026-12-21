@@ -23,11 +23,15 @@ struct ContentView: View {
     @State private var showGPIO = false
     @State private var showError = false
     // Tab CTC (tủ cửa): chọn thì GPIO tự ẩn, TROUBLE vẫn dùng được.
-    // Chỉ có MỘT nguồn trạng thái là ble.ctcFaultMode: nút tab CTC và ô "Fault CTC" cùng đọc/ghi nó,
-    // nên không thể lệch nhau (trước đây showCTC và ctcFaultMode là hai biến riêng).
-    private var showCTC: Bool { ble.ctcFaultMode }
+    // showCTC (hiện thẻ CTC) và ble.ctcFaultMode (tra lỗi CTC) là HAI biến riêng:
+    //  - Bấm tab CTC  -> hiện thẻ CTC và bật luôn tra lỗi CTC (tủ cửa nên lỗi cũng là lỗi CTC).
+    //  - Tích "Fault CTC" trong khung TROUBLE -> chỉ đổi chế độ tra lỗi, KHÔNG đụng tới tab CTC.
+    @State private var showCTC = false
     private var showCTCBinding: Binding<Bool> {
-        Binding(get: { ble.ctcFaultMode }, set: { ble.ctcFaultMode = $0 })
+        Binding(get: { showCTC }, set: { newValue in
+            showCTC = newValue
+            ble.ctcFaultMode = newValue
+        })
     }
     @State private var ctcOperation: CTCOperation? = nil
     // Mô phỏng cửa: "auto" = chỉ hiện khi thang chạy auto, "always" = luôn hiện, "off" = ẩn
@@ -137,6 +141,7 @@ struct ContentView: View {
                 ctcOperation = nil
                 selectedSignal = nil
                 showErrorGuide = false
+                showCTC = false
                 ble.resetAllSpecs()
             }
         }
@@ -166,7 +171,10 @@ struct ContentView: View {
             showGPIO = false
             selectedSignal = nil
         } else if title == "GPIO" {
-            ble.ctcFaultMode = false
+            if showCTC {
+                showCTC = false
+                ble.ctcFaultMode = false
+            }
         }
     }
 
@@ -530,16 +538,24 @@ struct ContentView: View {
             .background(Color.white.opacity(0.07))
             .cornerRadius(6)
 
-            ScrollView(.horizontal, showsIndicators: false) {
+            // Hai hàng cố định (không cuộn ngang) để các ô tích luôn thấy đủ, kể cả khi chưa kết nối BLE
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     historyModeToggle
                     inverterModeToggle
+                    Spacer(minLength: 0)
+                }
+                HStack(spacing: 6) {
                     ctcFaultModeButton
+                    Spacer(minLength: 0)
                     cabinetSelectorControl
                 }
             }
         }
     }
+
+    // Cỡ chữ của các ô tích: không phóng to theo textScale để khỏi tràn ngang
+    private var chipScale: CGFloat { min(textScale, 1.1) }
 
     private func modeToggleChip(
         title: String,
@@ -555,7 +571,7 @@ struct ContentView: View {
         }) {
             HStack(spacing: 6) {
                 Text(title)
-                    .font(.system(size: 10.5 * textScale, weight: .bold))
+                    .font(.system(size: 10.5 * chipScale, weight: .bold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                 ZStack(alignment: active ? .trailing : .leading) {
@@ -594,15 +610,14 @@ struct ContentView: View {
     private var ctcFaultModeButton: some View {
         Button(action: {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            // Chỉ đổi chế độ tra lỗi CTC. Không chọn tab CTC, không ẩn GPIO.
             ble.ctcFaultMode.toggle()
-            // Bật CTC từ ô này cũng phải ẩn GPIO như khi bấm tab CTC
-            if ble.ctcFaultMode { enforceCTCPanels(selected: "CTC") }
         }) {
             HStack(spacing: 4) {
                 Image(systemName: ble.ctcFaultMode ? "checkmark.square.fill" : "square")
-                    .font(.system(size: 10 * textScale, weight: .bold))
+                    .font(.system(size: 10 * chipScale, weight: .bold))
                 Text("Fault CTC")
-                    .font(.system(size: 10.5 * textScale, weight: .bold))
+                    .font(.system(size: 10.5 * chipScale, weight: .bold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
             }
@@ -1207,6 +1222,7 @@ struct ContentView: View {
     private func applyBoardSelection(_ board: SelectedBoardType) {
         showGPIO = false
         showError = false
+        showCTC = false
         ble.ctcFaultMode = false
         ctcOperation = nil
         selectedSignal = nil

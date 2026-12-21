@@ -968,8 +968,11 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         let row2 = l2 ?? line2
         let row3 = l3 ?? line3
         let row4 = l4 ?? line4
+        // Danh sách lỗi cuộn trên LCD 4 dòng nên mục đang chọn không luôn nằm ở dòng 3:
+        // ưu tiên dòng có con trỏ (> hoặc →), rồi tới dòng 3, 4, 2.
+        let scanRows = ErrorRowOrder.cursorFirst([row3, row4, row2])
         if ctx.ctcFault {
-            if let ctc = CTCErrorDatabase.match(lines: [row3], cabinet: cabinet) {
+            if let ctc = CTCErrorDatabase.match(lines: scanRows, cabinet: cabinet) {
                 updateUI {
                     guard self.ctcFaultMode, self.manualErrorSearch.isEmpty else { return }
                     if self.detectedCTCErrorID != ctc.id { self.detectedCTCErrorID = ctc.id }
@@ -979,7 +982,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         }
         if GroupParamDatabase.isSubItemRow(row3) { return }
         if ctx.inverter {
-            if let inv = InverterErrorDatabase.match(line3: row3, cabinet: cabinet) {
+            if let inv = InverterErrorDatabase.match(lines: scanRows, cabinet: cabinet) {
                 updateUI {
                     guard self.inverterErrorMode, self.manualErrorSearch.isEmpty else { return }
                     if self.detectedInverterError != inv { self.detectedInverterError = inv }
@@ -1048,7 +1051,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
                 add(match)
             }
         } else {
-            for row in [row2, row3, row4] {
+            for row in ErrorRowOrder.cursorFirst([row2, row3, row4]) {
                 let upper = row.uppercased().trimmingCharacters(in: .whitespaces)
                 if upper.range(of: #"^\([0-9]+\)"#, options: .regularExpression) != nil { continue }
                 if let bRange = upper.range(of: #"\[\s*[0-9]{1,3}\s*\]"#, options: .regularExpression) {
@@ -1693,5 +1696,16 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         nulSinceKey = 99
         txQueue.removeAll()
         writeInFlight = false
+    }
+}
+
+// Sắp thứ tự các dòng LCD khi dò lỗi: dòng có con trỏ chọn (> hoặc →) lên trước, giữ nguyên thứ tự còn lại.
+enum ErrorRowOrder {
+    static func hasCursor(_ row: String) -> Bool {
+        guard let first = row.first(where: { $0 != " " }) else { return false }
+        return first == ">" || first == "→"
+    }
+    static func cursorFirst(_ rows: [String]) -> [String] {
+        rows.filter { hasCursor($0) } + rows.filter { !hasCursor($0) }
     }
 }

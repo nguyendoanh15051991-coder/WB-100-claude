@@ -1065,6 +1065,14 @@ enum InverterErrorDatabase {
         cabinet == .gt ? gtList : wbList
     }
 
+    // Dò nhiều dòng LCD (đã sắp theo thứ tự ưu tiên), trả về dòng đầu tiên khớp.
+    static func match(lines: [String], cabinet: ElevatorCabinetType) -> InverterErrorDetail? {
+        for line in lines {
+            if let m = match(line3: line, cabinet: cabinet) { return m }
+        }
+        return nil
+    }
+
     static func match(line3: String, cabinet: ElevatorCabinetType) -> InverterErrorDetail? {
         let all = errors(for: cabinet)
         var text = line3.uppercased()
@@ -1072,6 +1080,11 @@ enum InverterErrorDatabase {
             .replacingOccurrences(of: "▲", with: "")
             .replacingOccurrences(of: "▼", with: "")
             .trimmingCharacters(in: .whitespaces)
+        // Bỏ mọi ký tự đầu dòng không phải chữ/số (con trỏ > , mũi tên, ký hiệu cờ, dấu cách...)
+        // để lệch cột hay thêm con trỏ không làm hỏng việc dò số thứ tự "1."
+        while let first = text.first, !(first.isLetter || first.isNumber) {
+            text.removeFirst()
+        }
         guard let numRange = text.range(of: #"^[0-9]{1,2}\.\s*"#, options: .regularExpression) else { return nil }
         text.removeSubrange(numRange)
         let key = normalize(text)
