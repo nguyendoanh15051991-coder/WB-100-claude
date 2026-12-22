@@ -154,6 +154,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var mcuTxQueue: [UInt8] = []
     private var mcuFirstFrame = true
     private var mcuStatsText = ""
+    private var mcuHsState = -1                    // bước bắt tay MCU báo về (-1 = chưa có)
     private var liteMode = false
     private var heartbeatTimer: DispatchSourceTimer?
     private var rssiTimer: DispatchSourceTimer?
@@ -585,12 +586,15 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
         if isMcuMode {
-            guard characteristic.uuid == HyundaiHHTProtocol.mcuLcdChar else { return }
+            guard characteristic.uuid == HyundaiHHTProtocol.mcuLcdChar
+                    || characteristic.uuid == HyundaiHHTProtocol.mcuCtrlChar else { return }
             if error != nil {
                 failConnection("Notify error")
                 return
             }
-            if characteristic.isNotifying, mcuKeyChar != nil, handshakePhase == .idle {
+            // Chờ cả LCD lẫn CTRL bật notify rồi mới gửi loại mạch, để không lỡ trạng thái bắt tay
+            if mcuLcdChar?.isNotifying == true, mcuCtrlChar?.isNotifying == true,
+               mcuKeyChar != nil, handshakePhase == .idle {
                 startMcuSession()
             }
             return
@@ -604,8 +608,8 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     }
 
     // MARK: - Chế độ MCU (nRF52840)
-    // MCU lo toàn bộ: nhịp NUL 100 ms, phím, lặp phím, tự nhả. App chỉ gửi sự kiện nhấn (mã phím) / nhả (0x00)
-    // và nhận khung LCD hoàn chỉnh 84 byte = 4 x [địa chỉ + 20 ký tự]. Không bắt tay, không heartbeat.
+    // MCU lo toàn bộ: nhịp NUL 100 ms, phím, lặp phím, tự nhả. App gửi loại mạch (để MCU bắt tay), sự kiện
+    // nhấn (mã phím) / nhả (0x00), và nhận khung LCD hoàn chỉnh 84 byte = 4 x [địa chỉ + 20 ký tự].
     private func startMcuSession() {
         guard isStreaming, mcuKeyChar != nil, handshakePhase == .idle else { return }
         connectionTimeoutWork?.cancel()
@@ -620,10 +624,12 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         mcuFirstFrame = true
         nulSinceKey = 99
         let blank = String(repeating: " ", count: HyundaiHHTProtocol.lcdCols)
-        setLCD(l1: "CONNECTED TO MCU    ", l2: "WAITING LCD DATA... ", l3: blank, l4: blank)
-        recordNote("MCU MODE: không bắt tay, MCU giữ nhịp")
+        setLCD(l1: "CONNECTED TO MCU    ", l2: "HANDSHAKE...        ", l3: blank, l4: blank)
+        mcuHsState = -1
+        let board: UInt8 = activeBoard == .gsp ? 1 : 0
+        recordNote("MCU MODE: gửi mạch " + activeBoard.rawValue + ", MCU bắt tay")
         if let ctrl = mcuCtrlChar {
-            connectedPeripheral?.writeValue(Data([0x02]), for: ctrl, type: .withResponse)   // xin khung LCD đầy đủ ngay
+            connectedPeripheral?.writeValue(Data([0x10, board]), for: ctrl, type: .withResponse)
         }
     }
 
@@ -660,7 +666,34 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     private func handleMcuCtrl(_ data: Data) {
         let b = [UInt8](data)
+        if b.count == 11, b[0] == 0xB0 {               // mã dự án MCU đọc được lúc bắt tay
+            let chars = b[1...].filter { $0 >= 0x21 && $0 <= 0x7E }
+            if let proj = String(bytes: chars, encoding: .ascii), !proj.isEmpty {
+                updateUI {
+                    if self.projectNo != proj { self.projectNo = proj }
+                }
+            }
+            return
+        }
         guard b.count >= 20 else { return }
+        let blank = String(repeating: " ", count: HyundaiHHTProtocol.lcdCols)
+        if b[0] < 3 {                                  // mạch còn chạy bản .ino cũ
+            if mcuFirstFrame {
+                setLCD(l1: "OLD MCU FIRMWARE    ", l2: "FLASH NEW .INO      ", l3: blank, l4: blank)
+            }
+            return
+        }
+        let state = Int((b[1] >> 4) & 0x03)
+        let echo = (b[1] & 0x04) != 0
+        let pcb = (b[1] & 0x08) != 0
+        if state != mcuHsState {
+            mcuHsState = state
+            let names = ["CHỜ APP", "CHỜ TỦ TRẢ PHIÊN", "CHỜ WBMAIN", "ĐANG CHẠY"]
+            recordNote("MCU HS: " + names[state] + " | phiên=" + (echo ? "OK" : "--") + " WBMAIN=" + (pcb ? "OK" : "--"))
+            if state == 3, mcuFirstFrame {
+                setLCD(l1: echo ? "CONNECTED TO BOARD  " : "NO REPLY FROM BOARD ", l2: "WAITING LCD DATA... ", l3: blank, l4: blank)
+            }
+        }
         func u16(_ i: Int) -> Int { return Int(b[i]) | (Int(b[i + 1]) << 8) }
         func u32(_ i: Int) -> Int { return u16(i) | (u16(i + 2) << 16) }
         let cabinetLive = (b[1] & 0x02) != 0
@@ -725,6 +758,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         mcuTxQueue.removeAll()
         mcuFirstFrame = true
         mcuStatsText = ""
+        mcuHsState = -1
     }
 
     private func startHyundaiHandshake() {
