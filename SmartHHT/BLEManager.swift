@@ -154,6 +154,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var mcuTxQueue: [UInt8] = []
     private var mcuFirstFrame = true
     private var mcuStatsText = ""
+    @Published var bridgeStats: String = ""      // 2 dòng số đếm của cầu nối nRF (rỗng = không dùng cầu nối)
     private var mcuHsState = -1                    // bước bắt tay MCU báo về (-1 = chưa có)
     private var liteMode = false
     private var heartbeatTimer: DispatchSourceTimer?
@@ -262,7 +263,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             lines.append(contentsOf: self.txMonitorBuffer)
             lines.append("TX NUL x" + String(self.txMonitorNulCount))
             lines.append(contentsOf: self.rxMonitorBuffer)
-            if !self.mcuStatsText.isEmpty { lines.append(self.mcuStatsText) }
+            if !self.mcuStatsText.isEmpty { lines.append(contentsOf: self.mcuStatsText.components(separatedBy: "\n")) }
             let low = self.txMonitorLowRx.keys.sorted().map { String(format: "%02X", $0) + "x" + String(self.txMonitorLowRx[$0] ?? 0) }.joined(separator: " ")
             lines.append("RX<0x20: " + (low.isEmpty ? "-" : low) + "  | RX tổng " + String(self.rxMonitorTotal) + "B")
             DispatchQueue.main.async { self.txMonitorLines = lines }
@@ -454,7 +455,8 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         peripheral.discoverServices([
             HyundaiHHTProtocol.mcuService,
             HyundaiHHTProtocol.hm10Service,
-            HyundaiHHTProtocol.bt24AltService
+            HyundaiHHTProtocol.bt24AltService,
+                HyundaiHHTProtocol.brgService
         ])
         armConnectionTimeout(5, reason: "No BLE service")
     }
@@ -544,6 +546,10 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
                 peripheral.discoverCharacteristics([HyundaiHHTProtocol.hm10Char], for: service)
             } else if service.uuid == HyundaiHHTProtocol.bt24AltService {
                 peripheral.discoverCharacteristics([HyundaiHHTProtocol.bt24AltReadChar, HyundaiHHTProtocol.bt24AltWriteChar], for: service)
+            } else if service.uuid == HyundaiHHTProtocol.brgService {
+                peripheral.discoverCharacteristics([HyundaiHHTProtocol.brgRxChar,
+                                                    HyundaiHHTProtocol.brgTxChar,
+                                                    HyundaiHHTProtocol.brgStatChar], for: service)
             } else if service.uuid == HyundaiHHTProtocol.mcuService {
                 peripheral.discoverCharacteristics([HyundaiHHTProtocol.mcuLcdChar,
                                                     HyundaiHHTProtocol.mcuKeyChar,
@@ -574,6 +580,13 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             } else if char.uuid == HyundaiHHTProtocol.hm10Char {
                 self.writeCharacteristic = char
                 self.readCharacteristic = char
+                peripheral.setNotifyValue(true, for: char)
+            } else if char.uuid == HyundaiHHTProtocol.brgTxChar {
+                self.writeCharacteristic = char
+            } else if char.uuid == HyundaiHHTProtocol.brgRxChar {
+                self.readCharacteristic = char
+                peripheral.setNotifyValue(true, for: char)
+            } else if char.uuid == HyundaiHHTProtocol.brgStatChar {
                 peripheral.setNotifyValue(true, for: char)
             } else if char.uuid == HyundaiHHTProtocol.bt24AltWriteChar {
                 self.writeCharacteristic = char
@@ -708,6 +721,22 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         scheduleTxMonitorFlush()
     }
 
+    private func handleBridgeStats(_ data: Data) {
+        let b = [UInt8](data)
+        guard b.count >= 20, b[0] == 0xB1 else { return }
+        func u16(_ i: Int) -> Int { return Int(b[i]) | (Int(b[i + 1]) << 8) }
+        func u32(_ i: Int) -> Int { return u16(i) | (u16(i + 2) << 16) }
+        var t = "nRF tủ->" + String(u32(1)) + "B  app->" + String(u32(5)) + "B"
+        t += "  phím=" + String(u16(9)) + " cuối=" + String(format: "%02X", b[17])
+        t += "\nnRF lỗi khung=" + String(u16(11)) + " tràn=" + String(u16(13))
+        t += " rớt=" + String(u16(15)) + " mtu=" + String(u16(18))
+        mcuStatsText = t
+        updateUI {
+            if self.bridgeStats != t { self.bridgeStats = t }
+        }
+        scheduleTxMonitorFlush()
+    }
+
     private func mcuTouchDown(_ key: UInt8) {
         isFingerDown = true
         currentKey = key
@@ -758,6 +787,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         mcuTxQueue.removeAll()
         mcuFirstFrame = true
         mcuStatsText = ""
+        updateUI { self.bridgeStats = "" }
         mcuHsState = -1
     }
 
@@ -884,6 +914,11 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard let data = characteristic.value, !data.isEmpty else { return }
+        // Bộ đếm của cầu nối nRF: không phải dữ liệu tủ, không được đưa vào bắt tay / parser LCD
+        if characteristic.uuid == HyundaiHHTProtocol.brgStatChar {
+            handleBridgeStats(data)
+            return
+        }
         if isMcuMode {
             if characteristic.uuid == HyundaiHHTProtocol.mcuLcdChar {
                 recordRXPacket(data, established: true)

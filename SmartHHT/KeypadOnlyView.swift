@@ -16,6 +16,14 @@ struct KeypadOnlyView: View {
             headerBar
             // LCD căn giữa, 20 ô trải đều bề ngang (cùng view với màn hình chính)
             LCDScreenView(lcd: ble.lcd, flash: false)
+            if !ble.bridgeStats.isEmpty {
+                Text(ble.bridgeStats)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundColor(.yellow)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 12)
+            }
             Spacer()
             keypadRow
         }

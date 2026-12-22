@@ -34,6 +34,12 @@ struct HyundaiHHTProtocol {
     static let mcuKeyChar       = CBUUID(string: "7A1C0003-5B6E-4C3D-9E2A-1F0B8D4C6A01")   // Write, 1 byte (0 = nhả)
     static let mcuCtrlChar      = CBUUID(string: "7A1C0004-5B6E-4C3D-9E2A-1F0B8D4C6A01")   // Notify + Write, 20 byte thống kê
     
+    // nRF52840 chế độ CẦU NỐI: chỉ chuyển byte UART <-> BLE, app xử lý như HM-10/BT24. STAT = bộ đếm chẩn đoán.
+    static let brgService       = CBUUID(string: "7A1C0010-5B6E-4C3D-9E2A-1F0B8D4C6A01")
+    static let brgRxChar        = CBUUID(string: "7A1C0011-5B6E-4C3D-9E2A-1F0B8D4C6A01")   // tủ -> app (Notify)
+    static let brgTxChar        = CBUUID(string: "7A1C0012-5B6E-4C3D-9E2A-1F0B8D4C6A01")   // app -> tủ (Write)
+    static let brgStatChar      = CBUUID(string: "7A1C0013-5B6E-4C3D-9E2A-1F0B8D4C6A01")   // Notify, 20 byte
+
     static let keyNUL: UInt8 = 0x00
     static let keyESC: UInt8 = 0x01
     static let keyUP:  UInt8 = 0x02
