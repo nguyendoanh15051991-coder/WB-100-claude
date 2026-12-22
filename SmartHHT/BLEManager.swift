@@ -152,6 +152,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var mcuKeyChar: CBCharacteristic?
     private var mcuCtrlChar: CBCharacteristic?
     private var mcuTxQueue: [UInt8] = []
+    private var mcuLcdBuffer = Data()
     private var mcuFirstFrame = true
     private var mcuStatsText = ""
     @Published var bridgeStats: String = ""      // 2 dòng số đếm của cầu nối nRF (rỗng = không dùng cầu nối)
@@ -456,7 +457,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             HyundaiHHTProtocol.mcuService,
             HyundaiHHTProtocol.hm10Service,
             HyundaiHHTProtocol.bt24AltService,
-                HyundaiHHTProtocol.brgService
+            HyundaiHHTProtocol.brgService
         ])
         armConnectionTimeout(5, reason: "No BLE service")
     }
@@ -595,6 +596,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
                 peripheral.setNotifyValue(true, for: char)
             }
         }
+        tryStartBridgeOrSerialHandshake()
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
@@ -613,12 +615,20 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             return
         }
         guard characteristic.uuid == self.readCharacteristic?.uuid else { return }
-        if (characteristic.isNotifying || error != nil),
-           self.writeCharacteristic != nil,
-           self.handshakePhase == .idle {
-            self.startHyundaiHandshake()
+        if characteristic.isNotifying || error != nil {
+            self.tryStartBridgeOrSerialHandshake()
         }
     }
+
+    private func tryStartBridgeOrSerialHandshake() {
+        guard !isMcuMode,
+              writeCharacteristic != nil,
+              readCharacteristic?.isNotifying == true,
+              handshakePhase == .idle else { return }
+        startHyundaiHandshake()
+    }
+
+
 
     // MARK: - Chế độ MCU (nRF52840)
     // MCU lo toàn bộ: nhịp NUL 100 ms, phím, lặp phím, tự nhả. App gửi loại mạch (để MCU bắt tay), sự kiện
@@ -634,6 +644,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             txMonitorNulCount = 0; rxMonitorTotal = 0; txMonitorLowRx.removeAll()
         }
         handshakePhase = .established
+        mcuLcdBuffer.removeAll()
         mcuFirstFrame = true
         nulSinceKey = 99
         let blank = String(repeating: " ", count: HyundaiHHTProtocol.lcdCols)
@@ -649,31 +660,50 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private func handleMcuFrame(_ data: Data) {
         let cols = HyundaiHHTProtocol.lcdCols
         let rowLen = cols + 1
-        guard data.count >= rowLen, data.count % rowLen == 0 else { return }
-        let bytes = [UInt8](data)
-        var changed = mcuFirstFrame
-        mcuFirstFrame = false
-        var offset = 0
-        while offset + rowLen <= bytes.count {
-            if let cell = HyundaiHHTProtocol.lcdCellIndex(forAddressByte: bytes[offset]), cell % cols == 0 {
-                let row = cell / cols
-                for col in 0..<cols {
-                    let b = bytes[offset + 1 + col]
-                    if row == 0 {
-                        rawByteRow0.setItem(at: col, value: b)
-                    }
-                    let ch = HyundaiHHTProtocol.decodeHHTByte(b)
-                    if var line = screenBuffer.item(at: row), line.item(at: col) != ch {
-                        line.setItem(at: col, value: ch)
-                        screenBuffer.setItem(at: row, value: line)
-                        changed = true
+        let frameLen = rowLen * HyundaiHHTProtocol.lcdRows // 84 bytes
+
+        mcuLcdBuffer.append(data)
+        // Tránh kẹt buffer nếu lệch byte kéo dài
+        if mcuLcdBuffer.count > frameLen * 4 {
+            mcuLcdBuffer = Data(mcuLcdBuffer.suffix(frameLen * 2))
+        }
+
+        // Đồng bộ về byte địa chỉ đầu dòng hợp lệ nếu đầu buffer bị lệch
+        while let first = mcuLcdBuffer.first,
+              HyundaiHHTProtocol.lcdCellIndex(forAddressByte: first).map({ $0 % cols != 0 }) ?? true {
+            mcuLcdBuffer.removeFirst()
+        }
+
+        while mcuLcdBuffer.count >= rowLen {
+            let chunkCount = (mcuLcdBuffer.count / rowLen) * rowLen
+            let usable = Data(mcuLcdBuffer.prefix(chunkCount))
+            mcuLcdBuffer.removeFirst(chunkCount)
+
+            let bytes = [UInt8](usable)
+            var changed = mcuFirstFrame
+            mcuFirstFrame = false
+            var offset = 0
+            while offset + rowLen <= bytes.count {
+                if let cell = HyundaiHHTProtocol.lcdCellIndex(forAddressByte: bytes[offset]), cell % cols == 0 {
+                    let row = cell / cols
+                    for col in 0..<cols {
+                        let b = bytes[offset + 1 + col]
+                        if row == 0 {
+                            rawByteRow0.setItem(at: col, value: b)
+                        }
+                        let ch = HyundaiHHTProtocol.decodeHHTByte(b)
+                        if var line = screenBuffer.item(at: row), line.item(at: col) != ch {
+                            line.setItem(at: col, value: ch)
+                            screenBuffer.setItem(at: row, value: line)
+                            changed = true
+                        }
                     }
                 }
+                offset += rowLen
             }
-            offset += rowLen
-        }
-        if changed {
-            scheduleLCDFlush()
+            if changed {
+                scheduleLCDFlush()
+            }
         }
     }
 
@@ -785,6 +815,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         mcuKeyChar = nil
         mcuCtrlChar = nil
         mcuTxQueue.removeAll()
+        mcuLcdBuffer.removeAll()
         mcuFirstFrame = true
         mcuStatsText = ""
         updateUI { self.bridgeStats = "" }
@@ -800,6 +831,11 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         if txMonitorFlag {
             txMonitorBuffer.removeAll(); rxMonitorBuffer.removeAll()
             txMonitorNulCount = 0; rxMonitorTotal = 0; txMonitorLowRx.removeAll()
+        }
+        if activeBoard == .hrgc {
+            handshakeNoEcho = false
+            finishHandshakeAndStartLoop() // Nhảy thẳng vào phát NUL 100ms và đọc LCD ngay lập tức
+            return
         }
         sendHandshakeChallenge()
     }
@@ -823,25 +859,51 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         bleQueue.asyncAfter(deadline: .now() + 0.85, execute: timeoutWork)
     }
 
+    private static func sessionMatchEndIndex(in data: Data) -> Int? {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 8 else { return nil }
+        for offset in 0...(bytes.count - 8) {
+            let sub = Data(bytes[offset..<(offset + 8)])
+            if HyundaiHHTProtocol.verifySession(sub) {
+                return offset + 8
+            }
+        }
+        return nil
+    }
+
     private func handleHandshakeRX(_ data: Data) {
         handshakeBuffer.append(data)
         if handshakePhase == .waitingSessionVerify {
-            if HyundaiHHTProtocol.verifySession(handshakeBuffer) {
+            if let matchEnd = Self.sessionMatchEndIndex(in: handshakeBuffer) {
                 handshakeTimeoutWork?.cancel()
+                let leftover = handshakeBuffer.count > matchEnd
+                    ? Data(handshakeBuffer.dropFirst(matchEnd))
+                    : Data()
                 handshakeBuffer = Data()
                 enqueuePacket(Data([0x4F, 0x4B]))
                 if activeBoard.pcbCodeIndices.isEmpty {
                     finishHandshakeAndStartLoop()
+                    if !leftover.isEmpty {
+                        parseHyundaiStream(leftover)
+                    }
                     return
                 }
 
                 let gen = self.handshakeGen
                 handshakePhase = .waitingPcbInfo
+                if !leftover.isEmpty {
+                    handshakeBuffer.append(leftover)
+                }
                 bleQueue.asyncAfter(deadline: .now() + 0.11) { [weak self] in
                     guard let self = self,
                           self.handshakeGen == gen,
                           self.handshakePhase == .waitingPcbInfo else { return }
+                    let pending = self.handshakeBuffer
+                    self.handshakeBuffer = Data()
                     self.sendSelectedPcbInfo()
+                    if !pending.isEmpty {
+                        self.handleHandshakeRX(pending)
+                    }
                 }
             }
         } else if handshakePhase == .waitingPcbInfo {
@@ -1677,6 +1739,14 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         pumpWrites()
     }
 
+    private func isHandshakePacket(_ packet: Data) -> Bool {
+        if handshakePhase == .waitingSessionVerify || handshakePhase == .waitingPcbInfo {
+            return true
+        }
+        return (packet.count >= 20 && packet.starts(with: Data("WBHHT".utf8)))
+            || packet.starts(with: Data("GTHHT".utf8))
+    }
+
     private func pumpWrites() {
         if writeInFlight && Date().timeIntervalSince(writeInFlightSince) > 1.0 {
             writeInFlight = false
@@ -1684,12 +1754,21 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         guard !writeInFlight, !txQueue.isEmpty,
               let peripheral = connectedPeripheral,
               let char = writeCharacteristic else { return }
-        let useNoResponse = char.properties.contains(.writeWithoutResponse)
+
+        let canNoResp = char.properties.contains(.writeWithoutResponse)
+        let canWithResp = char.properties.contains(.write)
+        var packet = txQueue.removeFirst()
+
+        // Gói bắt tay (22-byte PCB / session): ưu tiên .withResponse nếu có để tránh chẻ 20B + 2B gây timeout RS232/LAN
+        let forceWithResponse = isHandshakePacket(packet) && canWithResp
+        let useNoResponse = !forceWithResponse && canNoResp
+
         if useNoResponse && !peripheral.canSendWriteWithoutResponse {
+            txQueue.insert(packet, at: 0)
             schedulePumpRetry(after: 0.05)
             return
         }
-        var packet = txQueue.removeFirst()
+
         if useNoResponse {
             let maxLen = max(1, peripheral.maximumWriteValueLength(for: .withoutResponse))
             if packet.count > maxLen {
@@ -1709,7 +1788,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         if useNoResponse {
             peripheral.writeValue(packet, for: char, type: .withoutResponse)
             if !txQueue.isEmpty {
-                schedulePumpRetry(after: 0.02)
+                schedulePumpRetry(after: 0.01)
             }
         } else {
             writeInFlight = true
