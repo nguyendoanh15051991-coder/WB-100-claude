@@ -108,15 +108,13 @@ struct KeypadOnlyView: View {
                         Spacer()
                         SignalBarsView(rssi: item.rssi)
                     }
-                    HStack {
-                        Button("Connect WBVF") {
-                            showPicker = false
-                            ble.connect(to: item.peripheral, board: .wbvf)
-                        }
-                        Spacer()
-                        Button("Connect GSP") {
-                            showPicker = false
-                            ble.connect(to: item.peripheral, board: .gsp)
+                    HStack(spacing: 8) {
+                        ForEach(SelectedBoardType.allCases) { board in
+                            Button(board.rawValue) {
+                                showPicker = false
+                                ble.connect(to: item.peripheral, board: board)
+                            }
+                            .frame(maxWidth: .infinity)
                         }
                     }
                     .buttonStyle(.bordered)
