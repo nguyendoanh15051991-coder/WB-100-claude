@@ -4,11 +4,10 @@ import CoreBluetooth
 import AVFoundation
 import ReplayKit
 
-// 3 chế độ chọn Board gọn nhẹ, tự động nhận diện WBVF / WBVF2 / GSP / HRGC
+// 2 chế độ chọn Board: WBVF (tự thử cả WBVF2) và GSP
 enum SelectedBoardType: String, CaseIterable, Identifiable {
     case wbvf = "WBVF"
     case gsp  = "GSP"
-    case hrgc = "HRGC"
     
     var id: String { rawValue }
     
@@ -17,7 +16,6 @@ enum SelectedBoardType: String, CaseIterable, Identifiable {
         switch self {
         case .wbvf: return [0, 2] // Thử WBVF (0) trước, sau 500ms chưa có phản hồi thì gửi tiếp WBVF2 (2)
         case .gsp:  return [1]    // Gửi thẳng GSP / GT (1)
-        case .hrgc: return []     // Không cần gửi mã PCB
         }
     }
 }

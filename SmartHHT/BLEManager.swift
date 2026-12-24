@@ -70,6 +70,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     @Published private(set) var carTopMode: Bool = false
     private var keyPressSeq = 0
     private var pendingReleaseWorkItem: DispatchWorkItem?
+    private var lastKeyRelease: Date = .distantPast   // lúc gửi NUL nhả phím gần nhất, chỉ bleQueue
     private let keySendDelay: TimeInterval = 0.04
     private let keyMinHold: TimeInterval = 0.12
     private let keyRepeatSafetyLimit: TimeInterval = 3.0
@@ -78,11 +79,6 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     func setManualCarTopMode(_ enabled: Bool) {
         updateUI { self.carTopMode = enabled }
-    }
-
-    // Keypad Only: chỉ hiện LCD, không quét lỗi / thông số / mô phỏng cửa
-    func setLiteMode(_ on: Bool) {
-        bleQueue.async { self.liteMode = on }
     }
 
     private func syncCarTopModeFromLCD(lines: [String]) {
@@ -155,9 +151,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var mcuLcdBuffer = Data()
     private var mcuFirstFrame = true
     private var mcuStatsText = ""
-    @Published var bridgeStats: String = ""      // 2 dòng số đếm của cầu nối nRF (rỗng = không dùng cầu nối)
     private var mcuHsState = -1                    // bước bắt tay MCU báo về (-1 = chưa có)
-    private var liteMode = false
     private var heartbeatTimer: DispatchSourceTimer?
     private var rssiTimer: DispatchSourceTimer?
     private var currentKey: UInt8 = HyundaiHHTProtocol.keyNUL
@@ -761,9 +755,6 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         t += "\nnRF lỗi khung=" + String(u16(11)) + " tràn=" + String(u16(13))
         t += " rớt=" + String(u16(15)) + " mtu=" + String(u16(18))
         mcuStatsText = t
-        updateUI {
-            if self.bridgeStats != t { self.bridgeStats = t }
-        }
         scheduleTxMonitorFlush()
     }
 
@@ -818,7 +809,6 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         mcuLcdBuffer.removeAll()
         mcuFirstFrame = true
         mcuStatsText = ""
-        updateUI { self.bridgeStats = "" }
         mcuHsState = -1
     }
 
@@ -831,11 +821,6 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         if txMonitorFlag {
             txMonitorBuffer.removeAll(); rxMonitorBuffer.removeAll()
             txMonitorNulCount = 0; rxMonitorTotal = 0; txMonitorLowRx.removeAll()
-        }
-        if activeBoard == .hrgc {
-            handshakeNoEcho = false
-            finishHandshakeAndStartLoop() // Nhảy thẳng vào phát NUL 100ms và đọc LCD ngay lập tức
-            return
         }
         sendHandshakeChallenge()
     }
@@ -881,14 +866,6 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
                     : Data()
                 handshakeBuffer = Data()
                 enqueuePacket(Data([0x4F, 0x4B]))
-                if activeBoard.pcbCodeIndices.isEmpty {
-                    finishHandshakeAndStartLoop()
-                    if !leftover.isEmpty {
-                        parseHyundaiStream(leftover)
-                    }
-                    return
-                }
-
                 let gen = self.handshakeGen
                 handshakePhase = .waitingPcbInfo
                 if !leftover.isEmpty {
@@ -1078,10 +1055,6 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
         let l3 = String(screenBuffer.item(at: 2) ?? [])
         let l4 = String(screenBuffer.item(at: 3) ?? [])
 
-        if liteMode {
-            publishLCD([l1, l2, l3, l4])
-            return
-        }
         syncCarTopModeFromLCD(lines: [l1, l2, l3, l4])
         syncDoorZoneFromLCD(row0Bytes: rawByteRow0, line1: l1)
         extractElevatorSpecs(line3: l3, line4: l4)
@@ -1353,8 +1326,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
     }
 
     private func scanGroupParam(l2: String, l3: String, l4: String) {
-        guard isStreaming, handshakePhase == .established,
-              activeBoard == .wbvf || activeBoard == .gsp else { return }
+        guard isStreaming, handshakePhase == .established else { return }
         let found = GroupParamDatabase.match(line2: l2, line3: l3, line4: l4)
         guard found != pendingGroupParam else { return }
         pendingGroupParam = found
@@ -1557,6 +1529,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
                 txQueue.removeAll()
                 if handshakePhase == .established {
                     queueDefiniteNUL()
+                    lastKeyRelease = Date()
                 }
             }
             recordNote("TOUCH BURST GUARD: PAUSE 0.6s")
@@ -1579,7 +1552,11 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             self.pendingReleaseWorkItem?.cancel()
             self.pendingReleaseWorkItem = nil
 
+            // Chỉ chờ khi cần tách 2 lần bấm bằng NUL; đường truyền đang rảnh thì gửi ngay.
+            var sendDelay = max(0, self.keySendDelay - Date().timeIntervalSince(self.lastKeyRelease))
+
             if self.isFingerDown || self.currentKey != HyundaiHHTProtocol.keyNUL {
+                sendDelay = self.keySendDelay
                 self.keyRepeatTimer?.cancel()
                 self.keyRepeatTimer = nil
                 self.isRepeating = false
@@ -1592,7 +1569,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             self.currentKey = keyCode
             self.keyDownTimestamp = Date()
 
-            self.bleQueue.asyncAfter(deadline: .now() + self.keySendDelay) { [weak self] in
+            self.bleQueue.asyncAfter(deadline: .now() + sendDelay) { [weak self] in
                 guard let self = self, self.keyPressSeq == seq, self.currentKey == keyCode,
                       self.handshakePhase == .established else { return }
                 self.sendKeyNow(keyCode)
@@ -1623,6 +1600,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
                 if self.handshakePhase == .established {
                     self.txQueue.removeAll { $0 != Data([HyundaiHHTProtocol.keyNUL]) }
                     self.queueDefiniteNUL()
+                    self.lastKeyRelease = Date()
                 }
             }
             self.pendingReleaseWorkItem = work
@@ -1678,6 +1656,7 @@ class HyundaiBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, C
             self.txQueue.removeAll()
             if self.handshakePhase == .established {
                 self.queueDefiniteNUL()
+                self.lastKeyRelease = Date()
             }
         }
     }

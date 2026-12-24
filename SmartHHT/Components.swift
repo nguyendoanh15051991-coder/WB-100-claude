@@ -7,36 +7,41 @@ import ReplayKit
 struct LCDScreenView: View {
     @ObservedObject var lcd: LCDDisplayModel
     let flash: Bool
+
+    // Muốn chữ to/nhỏ hơn: chỉnh số này. NHỎ hơn = chữ TO, sát nhau hơn (không nên dưới 0.62).
+    private let cellToFontRatio: CGFloat = 0.65
+
+    // Cỡ chữ tính theo bề rộng 1 ô, khung LCD cao theo cỡ chữ
+    private var lcdWidth: CGFloat { min(UIScreen.main.bounds.width - 24, 520) }
+    private var fontSize: CGFloat { (lcdWidth - 12) / 20.0 / cellToFontRatio }
+    private var lcdHeight: CGFloat { (fontSize * 1.2 * 4 + 3 * 4 + 16).rounded(.up) }
+
     var body: some View {
-        GeometryReader { geo in
-            let innerWidth = max(200, geo.size.width - 42)
-            let computedFontSize = (innerWidth / 20.0) * 1.35
-            ZStack {
-                VStack(alignment: .center, spacing: 5) {
-                    ForEach(0..<4, id: \.self) { i in
-                        LCDLineText(row: lcd.rows.item(at: i) ?? LCDRow.blank, fontSize: computedFontSize)
-                            .equatable()
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 10)
-                .background(Color(red: 0.56, green: 0.78, blue: 0.25))
-                .cornerRadius(12)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .stroke(Color.gray.opacity(0.6), lineWidth: 4)
-                )
-                .shadow(color: .black.opacity(0.5), radius: 8, x: 0, y: 4)
-                if flash {
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(Color.white.opacity(0.75))
-                        .transition(.opacity)
+        ZStack {
+            VStack(alignment: .center, spacing: 4) {
+                ForEach(0..<4, id: \.self) { i in
+                    LCDLineText(row: lcd.rows.item(at: i) ?? LCDRow.blank, fontSize: fontSize)
+                        .equatable()
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 8)
+            .background(Color(red: 0.56, green: 0.78, blue: 0.25))
+            .cornerRadius(12)
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(Color.gray.opacity(0.6), lineWidth: 4)
+            )
+            .shadow(color: .black.opacity(0.5), radius: 8, x: 0, y: 4)
+            if flash {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color.white.opacity(0.75))
+                    .transition(.opacity)
+            }
         }
-        .frame(height: 132)
-        .padding(.horizontal, 12)
+        .frame(width: lcdWidth, height: lcdHeight)
+        .frame(maxWidth: .infinity)
         .padding(.bottom, 8)
     }
 }

@@ -12,9 +12,7 @@ struct ContentView: View {
     @State private var showRecorderError = false
     @State private var recorderErrorText = ""
     @State private var showDeviceSheet = false
-    @State private var pendingDevice: BLEDeviceItem? = nil
     @State private var isKeypadUnlocked = false
-    @State private var showKeypadOnly = false
     @State private var sharedItem: SharedMediaItem?
     @State private var flashLCD = false
     @State private var selectedSignal: SelectedIOSignal?
@@ -43,9 +41,11 @@ struct ContentView: View {
         [showGPIO, showError, showGroupPanel, showCTC].filter { $0 }.count
     }
     private var textScale: CGFloat {
-        (panelCount <= 1 && !showGPIO) ? 1.35 : 1.0
+        (panelCount <= 1 && !showGPIO) ? 1.45 : 1.1
     }
     private var gpioLarge: Bool { false }
+    // Thẻ thông tin dự án: phóng to khi không mở GPIO (GPIO cần chỗ cho 7-8 hàng)
+    private var infoScale: CGFloat { showGPIO ? 1.0 : 1.5 }
     private var lang: AppLanguage { AppLanguage(rawValue: languageRaw) ?? .vi }
     private func tr(_ vi: String, _ en: String) -> String { lang == .vi ? vi : en }
 
@@ -122,9 +122,6 @@ struct ContentView: View {
         .sheet(isPresented: $showDeviceSheet) {
             devicePickerSheet
         }
-        .fullScreenCover(isPresented: $showKeypadOnly) {
-            KeypadOnlyView(ble: ble)
-        }
         .sheet(item: $sharedItem) { media in
             ShareSheetView(item: media.item)
         }
@@ -198,14 +195,14 @@ struct ContentView: View {
         }) {
             HStack(spacing: 3) {
                 Image(systemName: isOn.wrappedValue ? "eye.fill" : "eye.slash")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                 Text(title)
-                    .font(.system(size: 10.5, weight: .bold))
+                    .font(.system(size: 14, weight: .bold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 4)
+            .padding(.vertical, 8)
             .background(isOn.wrappedValue ? Color.cyan : Color.white.opacity(0.08))
             .foregroundColor(isOn.wrappedValue ? .black : .gray)
             .cornerRadius(6)
@@ -762,14 +759,14 @@ struct ContentView: View {
                     .fill(ble.isConnected ? Color.green : Color.red)
                     .frame(width: 8, height: 8)
                 Text(ble.statusText)
-                    .font(.caption.bold())
+                    .font(.system(size: 15, weight: .bold))
                     .foregroundColor(.white)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                 if ble.isConnected && ble.currentRSSI != 0 {
                     SignalBarsView(rssi: ble.currentRSSI)
                     Text("\(ble.currentRSSI) dBm")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
                         .foregroundColor(rssiColor(ble.currentRSSI))
                         .fixedSize()
                     if ble.currentRSSI <= -85 {
@@ -828,17 +825,12 @@ struct ContentView: View {
             isRecording: recorder.isRecording,
             isKeypadUnlocked: isKeypadUnlocked,
             txMonitorEnabled: ble.txMonitorEnabled,
-            keypadOnlyMode: showKeypadOnly,
             doorSimMode: doorSimMode,
             languageRaw: languageRaw,
             onScan: toggleScan,
             onCapture: captureScreen,
             onRecord: toggleRecording,
             onKeypadLock: toggleKeypadLock,
-            onKeypadOnly: {
-                ble.releaseAllKeys()
-                showKeypadOnly = true
-            },
             onTxMonitor: { ble.setTxMonitor($0) },
             onDoorSimMode: { doorSimMode = $0 },
             onLanguage: { languageRaw = $0 }
@@ -867,10 +859,10 @@ struct ContentView: View {
     private var infoCardHeader: some View {
         HStack(spacing: 6) {
             Text(tr("DỰ ÁN:", "PROJECT:"))
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .font(.system(size: 11 * infoScale, weight: .semibold, design: .monospaced))
                 .foregroundColor(.gray)
             Text(ble.projectNo)
-                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                .font(.system(size: 11.5 * infoScale, weight: .bold, design: .monospaced))
                 .foregroundColor(ble.projectNo == "--" ? Color.gray.opacity(0.5) : Color.green)
                 .lineLimit(1)
             Spacer(minLength: 4)
@@ -879,8 +871,8 @@ struct ContentView: View {
             }
         }
         .padding(.horizontal, 10)
-        .padding(.top, 6)
-        .padding(.bottom, 4)
+        .padding(.top, 6 * infoScale)
+        .padding(.bottom, 4 * infoScale)
     }
 
     private var cabinetSelectorControl: some View {
@@ -915,24 +907,24 @@ struct ContentView: View {
         HStack {
             HStack(spacing: 4) {
                 Text(tr("Số tầng:", "Max Floor:"))
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .font(.system(size: 11 * infoScale, weight: .medium, design: .monospaced))
                     .foregroundColor(.gray)
                 Text(ble.maxFloor)
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .font(.system(size: 11 * infoScale, weight: .bold, design: .monospaced))
                     .foregroundColor(ble.maxFloor == "--" ? Color.gray.opacity(0.5) : Color.white)
             }
             Spacer()
             HStack(spacing: 4) {
                 Text(tr("Tốc độ:", "E/L Speed:"))
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .font(.system(size: 11 * infoScale, weight: .medium, design: .monospaced))
                     .foregroundColor(.gray)
                 Text(ble.elSpeed)
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .font(.system(size: 11 * infoScale, weight: .bold, design: .monospaced))
                     .foregroundColor(ble.elSpeed == "--" ? Color.gray.opacity(0.5) : Color.white)
             }
         }
         .padding(.horizontal, 10)
-        .padding(.bottom, 4)
+        .padding(.bottom, 4 * infoScale)
     }
 
     private var ioMatrixSection: some View {
@@ -996,7 +988,6 @@ struct ContentView: View {
         if ble.isConnected {
             ble.disconnect()
         } else {
-            pendingDevice = nil
             ble.startScan()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                 showDeviceSheet = true
@@ -1119,64 +1110,31 @@ struct ContentView: View {
         .padding(.bottom, 10)
     }
 
-    // Hiển thị nút chọn Board ngay bên dưới thiết bị để tránh lỗi kẹt giao diện SwiftUI
+    // Mỗi thiết bị có sẵn nút chọn Board ngay bên dưới: bấm 1 lần là kết nối
     private var devicePickerSheet: some View {
         NavigationView {
             List(ble.discoveredDevices) { item in
-                VStack(alignment: .leading, spacing: 10) {
-                    Button(action: {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            if pendingDevice?.id == item.id {
-                                pendingDevice = nil
-                            } else {
-                                pendingDevice = item
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(item.name).font(.headline)
+                        Spacer()
+                        SignalBarsView(rssi: item.rssi)
+                    }
+                    HStack(spacing: 10) {
+                        ForEach(SelectedBoardType.allCases) { board in
+                            Button(action: {
+                                applyBoardSelection(board)
+                                showDeviceSheet = false
+                                ble.connect(to: item.peripheral, board: board)
+                            }) {
+                                Text(board.rawValue)
+                                    .font(.system(size: 17, weight: .bold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 4)
                             }
-                        }
-                    }) {
-                        HStack {
-                            Image(systemName: "antenna.radiowaves.left.and.right")
-                                .foregroundColor(.blue)
-                            VStack(alignment: .leading) {
-                                Text(item.name)
-                                    .fontWeight(.semibold)
-                                    .foregroundColor(.primary)
-                                Text(item.id.uuidString)
-                                    .font(.caption2)
-                                    .foregroundColor(.gray)
-                            }
-                            Spacer()
-                            SignalBarsView(rssi: item.rssi)
                         }
                     }
-                    .buttonStyle(.plain)
-
-                    if pendingDevice?.id == item.id {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(tr("Chọn loại Board đang cắm:", "Select Connected Board:"))
-                                .font(.caption.bold())
-                                .foregroundColor(.secondary)
-
-                            ForEach(SelectedBoardType.allCases) { board in
-                                Button(action: {
-                                    let targetPeripheral = item.peripheral
-                                    applyBoardSelection(board)
-                                    pendingDevice = nil
-                                    showDeviceSheet = false
-                                    ble.connect(to: targetPeripheral, board: board)
-                                }) {
-                                    Text(board.rawValue)
-                                        .font(.system(size: 13, weight: .bold))
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 9)
-                                        .background(Color.blue.opacity(0.15))
-                                        .foregroundColor(.blue)
-                                        .cornerRadius(8)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.top, 4)
-                    }
+                    .buttonStyle(.bordered)
                 }
                 .padding(.vertical, 4)
             }
@@ -1184,20 +1142,13 @@ struct ContentView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button(tr("Quét lại", "Rescan")) {
-                        pendingDevice = nil
                         ble.startScan()
                     }
                 }
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button(tr("Đóng", "Close")) {
-                        pendingDevice = nil
                         showDeviceSheet = false
                     }
-                }
-            }
-            .onAppear {
-                if ble.discoveredDevices.count == 1 {
-                    pendingDevice = ble.discoveredDevices.first
                 }
             }
         }
@@ -1218,14 +1169,12 @@ struct SettingsMenuView: View, Equatable {
     let isRecording: Bool
     let isKeypadUnlocked: Bool
     let txMonitorEnabled: Bool
-    let keypadOnlyMode: Bool
     let doorSimMode: String
     let languageRaw: String
     let onScan: () -> Void
     let onCapture: () -> Void
     let onRecord: () -> Void
     let onKeypadLock: () -> Void
-    let onKeypadOnly: () -> Void
     let onTxMonitor: (Bool) -> Void
     let onDoorSimMode: (String) -> Void
     let onLanguage: (String) -> Void
@@ -1235,7 +1184,6 @@ struct SettingsMenuView: View, Equatable {
         a.isRecording == b.isRecording &&
         a.isKeypadUnlocked == b.isKeypadUnlocked &&
         a.txMonitorEnabled == b.txMonitorEnabled &&
-        a.keypadOnlyMode == b.keypadOnlyMode &&
         a.doorSimMode == b.doorSimMode &&
         a.languageRaw == b.languageRaw
     }
@@ -1258,10 +1206,6 @@ struct SettingsMenuView: View, Equatable {
             Button(action: onKeypadLock) {
                 Label(isKeypadUnlocked ? tr("Khóa phím", "Lock keypad") : tr("Mở khóa phím", "Unlock keypad"),
                       systemImage: isKeypadUnlocked ? "lock.fill" : "lock.open.fill")
-            }
-            Button(action: onKeypadOnly) {
-                Label(tr("Chế độ Keypad Only", "Keypad Only mode"),
-                      systemImage: "keyboard")
             }
             Toggle(isOn: Binding(get: { txMonitorEnabled }, set: { onTxMonitor($0) })) {
                 Label(tr("Theo dõi byte gửi/nhận", "Byte monitor (TX/RX)"), systemImage: "list.bullet.rectangle")
