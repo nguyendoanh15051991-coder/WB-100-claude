@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: namespace-profile-anhnguyen
     steps:
       - uses: actions/checkout@v4
 
