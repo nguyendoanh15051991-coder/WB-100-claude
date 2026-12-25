@@ -12,10 +12,16 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Cài XcodeGen
-        run: brew install xcodegen
+        run: |
+          curl -L https://github.com -o xcodegen.zip
+          unzip -q xcodegen.zip
+          sudo mkdir -p /usr/local/bin /usr/local/share/xcodegen
+          sudo cp xcodegen/bin/xcodegen /usr/local/bin/
+          sudo cp -r xcodegen/share/xcodegen/* /usr/local/share/xcodegen/
+          rm -rf xcodegen xcodegen.zip
 
       - name: Tạo project Xcode từ project.yml
-        run: xcodegen generate
+        run: /usr/local/bin/xcodegen generate
 
       - name: Build (không ký số)
         run: |
